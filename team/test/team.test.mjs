@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import http from 'node:http'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 import { AccountStore, id } from '../accountStore.mjs'
 import { DockerWorkspaces, docker, prepareFiles } from '../workspaces.mjs'
@@ -28,6 +30,13 @@ function fixtureFiles() {
     ['NOTES.md', '# Alloy notes\nExample only.\n'],
   ].map(([path, text]) => ({ path, data: Buffer.from(text).toString('base64') }))
 }
+async function cleanupDeployment(prefix) {
+  assert.match(prefix, /^matos-team-[a-f0-9]{16}$/)
+  const names = await docker(['volume', 'ls', '--format', '{{.Name}}', '--filter', 'name=' + prefix])
+  for (const name of names.split('\n'))
+    if (name.startsWith(prefix + '-')) await docker(['volume', 'rm', name])
+  await docker(['network', 'rm', prefix]).catch(() => {})
+}
 async function fixture(t, live = false) {
   const dir = await mkdtemp(join(tmpdir(), 'matos-test-'))
   const store = await AccountStore.open(dir)
@@ -37,7 +46,10 @@ async function fixture(t, live = false) {
     : {
         get: () => null,
         invalidate: async () => {},
-        prepare: async () => {},
+        prepare: async (resource, files, uid) => {
+          prepareFiles(resource, files)
+          store.createResource(uid, resource)
+        },
         close: async () => {},
       }
   const server = createTeamServer({ store, pool, origin })
@@ -45,36 +57,36 @@ async function fixture(t, live = false) {
     server.closeAllConnections()
     server.close()
     await pool.close()
-    if (live) {
-      const names = await docker([
-        'volume',
-        'ls',
-        '--format',
-        '{{.Name}}',
-        '--filter',
-        'name=' + pool.prefix,
-      ])
-      for (const name of names.split('\n'))
-        if (name.startsWith(pool.prefix + '-')) await docker(['volume', 'rm', name])
-      await docker(['network', 'rm', pool.prefix]).catch(() => {})
-    }
+    if (live) await cleanupDeployment(pool.prefix)
     store.db.close()
     await rm(dir, { recursive: true, force: true })
   })
   if (live) await pool.initialize()
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
+  const { request, post, enter } = client(server.address().port)
+  const a = (await post('login', '', address)).cookie
+  await post('register', '', { ...peer, role: 'admin' }, 201)
+  const b = store.byEmail(peer.email)
+  assert.equal(b.role, 'member')
+  await post('login', '', peer, 403)
+  await post('admin/status', a, { userId: b.id, action: 'approve' })
+  const bCookie = (await post('login', '', peer)).cookie
+  return { store, admin, pool, request, post, a, b, bCookie, enter }
+}
+
+function client(port, site = origin) {
   function request(
     path,
-    { cookie = '', body, host = 'localhost:17474', from = origin, form = false } = {},
+    { cookie = '', body, host = new URL(site).host, from = site, form = false, method } = {},
   ) {
     return new Promise((resolve, reject) => {
       const req = http.request(
         {
           host: '127.0.0.1',
-          port: server.address().port,
+          port,
           path,
-          method: body ? 'POST' : 'GET',
+          method: method || (body ? 'POST' : 'GET'),
           headers: {
             host,
             cookie,
@@ -111,13 +123,6 @@ async function fixture(t, live = false) {
     assert.equal(reply.status, status, path + ' ' + reply.text.slice(0, 190))
     return reply
   }
-  const a = (await post('login', '', address)).cookie
-  await post('register', '', { ...peer, role: 'admin' }, 201)
-  const b = store.byEmail(peer.email)
-  assert.equal(b.role, 'member')
-  await post('login', '', peer, 403)
-  await post('admin/status', a, { userId: b.id, action: 'approve' })
-  const bCookie = (await post('login', '', peer)).cookie
   async function enter(cookie) {
     const { data } = await post('workspace/open', cookie)
     const host = new URL(data.action).host
@@ -127,7 +132,7 @@ async function fixture(t, live = false) {
     assert.equal((await request('/__team/enter', enter)).status, 403)
     return { host, from: 'http://' + host, cookie: session.cookie }
   }
-  return { store, admin, pool, request, post, a, b, bCookie, enter }
+  return { request, post, enter }
 }
 
 test('approval, admin-only access, origin, login rotation and global disabling', async (t) => {
@@ -315,10 +320,34 @@ test(
     })
     assert.equal(dataLink.status, 201, dataLink.text.slice(0, 130))
     const assetUrl = new URL(dataLink.data.inviteUrl).pathname
+    const volume = pool.name('asset', dataLink.data.invite.id)
+    const unused = await request('/api/assets/invites', {
+      ...left,
+      body: { ...pkg, assetRefs: ['knowledge:alloy-notes'] },
+    })
+    assert.equal(unused.status, 201)
+    const unusedVolume = pool.name('asset', unused.data.invite.id)
+    assert.deepEqual(await assetVolumes(pool), [volume, unusedVolume].sort())
+    store.run('UPDATE links SET expires=0 WHERE id=?', unused.data.invite.id)
+    const expired = await request(
+      '/api/assets/invites?projectPath=' + encodeURIComponent(projectPath),
+      left,
+    )
+    assert.equal(expired.data.invites.find((row) => row.id === unused.data.invite.id).active, false)
+    assert.equal(
+      (await request(new URL(unused.data.inviteUrl).pathname, { cookie: bCookie })).status,
+      410,
+    )
+    await pool.sweepSnapshots()
+    assert.deepEqual(await assetVolumes(pool), [volume])
     assert.equal(
       (await request(assetUrl + '/accept', { cookie: bCookie, body: {}, form: true })).status,
       303,
     )
+    // Expiration closes admissions without destroying existing mounts.
+    store.run('UPDATE links SET expires=0 WHERE id=?', dataLink.data.invite.id)
+    await pool.sweepSnapshots()
+    assert.deepEqual(await assetVolumes(pool), [volume])
     const imported = await enter(bCookie)
     assert.match((await request('/api/matos/assets?refresh=1', imported)).text, /alloy-notes/)
     await run(b.id, 'test ! -e ' + sharedDir)
@@ -328,6 +357,23 @@ test(
       200,
     )
     assert.equal(store.mounts(b.id).length, 0)
+    assert.deepEqual(await assetVolumes(pool), [])
+    const again = await request('/api/assets/invites', {
+      ...left,
+      body: { ...pkg, assetRefs: ['knowledge:alloy-notes'] },
+    })
+    assert.equal(again.status, 201)
+    const sharedAsset = new URL(again.data.inviteUrl).pathname
+    assert.equal(
+      (await request(sharedAsset + '/accept', { cookie: bCookie, body: {}, form: true })).status,
+      303,
+    )
+    assert.equal(store.mounts(b.id).length, 1)
+    assert.equal((await request('/api/projects/' + projectId, { ...left, method: 'DELETE' })).status, 200)
+    assert.equal((await request(sharedAsset, { cookie: bCookie })).status, 404)
+    assert.equal(store.mounts(b.id).length, 0)
+    assert.deepEqual(await assetVolumes(pool), [])
+    await run(admin.id, 'test -f "' + root + '/asset.json"')
   },
 )
 
@@ -405,4 +451,348 @@ test('team login is isolated from invitation redirects and workspace domains', a
     (await request('/api/me', { host: 'w-' + admin.id + '.localhost:17474', cookie: a })).status,
     401,
   )
+})
+
+const liveTest = { skip: !process.env.MATOS_TEAM_TEST_IMAGE, timeout: 300000 }
+
+async function thirdMember({ store, post, a }) {
+  const account = { ...peer, name: 'Carol', email: 'carol@example.test' }
+  await post('register', '', account, 201)
+  const c = store.byEmail(account.email)
+  await post('admin/status', a, { userId: c.id, action: 'approve' })
+  return { c, cCookie: (await post('login', '', account)).cookie }
+}
+
+test('concurrent redemption takes one seat, closed links reject preview, leaving never reopens a spent link', async (t) => {
+  const f = await fixture(t)
+  const { store, admin, request, bCookie, b } = f
+  const { c, cCookie } = await thirdMember(f)
+  const p = { id: id(), folder: 'One seat' }
+  const key = id()
+  const url = '/invite/' + store.newLink(admin.id, 'project', p, 'One seat', [], 1, 2, key)
+  const accept = (cookie) => request(url + '/accept', { cookie, form: true, body: {} })
+  const replies = await Promise.all([accept(bCookie), accept(cCookie)])
+  assert.deepEqual(replies.map((r) => r.status).sort(), [303, 410])
+  const winner = replies[0].status === 303 ? b : c
+  assert.equal(store.mounts(winner.id).length, 1)
+  for (const cookie of ['', bCookie, cCookie]) assert.equal((await request(url, { cookie })).status, 410)
+  assert.deepEqual(store.detachProject(winner.id, p.id), [winner.id])
+  assert.equal(store.mounts(winner.id).length, 0)
+  assert.equal((await request(url)).status, 410)
+  const expired = '/invite/' + store.newLink(admin.id, 'project', p, 'Expired', [], 1, -1, id())
+  for (const cookie of ['', bCookie]) assert.equal((await request(expired, { cookie })).status, 410)
+  assert.equal(
+    (await request(expired + '/accept', { cookie: bCookie, form: true, body: {} })).status,
+    410,
+  )
+})
+
+test(
+  'parallel workspace opens, isolated reads and recovery after an unexpected exit',
+  liveTest,
+  async (t) => {
+    const f = await fixture(t, true)
+    const { pool, request, enter, admin, a, b, bCookie, post } = f
+    const { c, cCookie } = await thirdMember(f)
+    const tabs = await Promise.all([a, bCookie, cCookie, bCookie, bCookie].map(enter))
+    const users = [admin, b, c, b, b]
+    assert.equal(pool.running.size, 3)
+    const before = users.slice(0, 3).map((u) => pool.get(u.id).cid)
+    assert.equal(new Set(before).size, 3)
+    const check = async () => {
+      const replies = await Promise.all(
+        Array.from({ length: 30 }, (_, i) =>
+          request(i % 2 ? '/api/me' : '/api/health', tabs[i % tabs.length]),
+        ),
+      )
+      for (const [i, reply] of replies.entries()) {
+        assert.equal(reply.status, 200, reply.text.slice(0, 130))
+        if (i % 2) assert.equal(reply.data.userId, users[i % users.length].id)
+      }
+    }
+    await check()
+    const marker = id()
+    await docker(['exec', before[1], 'sh', '-ec', 'echo ' + marker + ' > "$HOME/recovery-marker"'])
+    await docker(['kill', before[1]])
+    // A write with an unknown outcome must never be replayed automatically.
+    const pendingId = id()
+    const failedWrite = await request('/api/projects', {
+      ...tabs[1],
+      body: { id: pendingId, name: 'Do not replay' },
+    })
+    assert.equal(failedWrite.status, 502)
+    const reads = await Promise.all(tabs.map((tab) => request('/api/health', tab)))
+    assert.deepEqual(
+      reads.map((r) => r.status),
+      [200, 200, 200, 200, 200],
+    )
+    assert.notEqual(pool.get(b.id).cid, before[1])
+    assert.ok(!(await request('/api/projects', tabs[1])).data.projects.some((p) => p.id === pendingId))
+    assert.equal(pool.get(admin.id).cid, before[0])
+    assert.equal(pool.get(c.id).cid, before[2])
+    assert.equal(
+      await docker(['exec', pool.get(b.id).cid, 'cat', '/home/node/state/recovery-marker']),
+      marker,
+    )
+    await check()
+    await post('workspace/stop', bCookie)
+    assert.equal((await request('/api/health', tabs[1])).status, 409)
+    assert.equal(pool.get(b.id), null)
+  },
+)
+
+test(
+  'missing and restored shares, member departure and owner deletion survive rescans and reopening',
+  liveTest,
+  async (t) => {
+    const f = await fixture(t, true)
+    const { pool, request, enter, admin, a, b, bCookie, post, store } = f
+    const { c, cCookie } = await thirdMember(f)
+    const left = await enter(a)
+    const projects = async (tab) => {
+      const response = await request('/api/projects', tab)
+      assert.equal(response.status, 200, response.text.slice(0, 100))
+      return response.data.projects
+    }
+    const create = async (name) => {
+      const projectId = id()
+      const response = await request('/api/projects', {
+        ...left,
+        body: { id: projectId, name, metadata: { kind: 'prototype' } },
+      })
+      assert.ok([200, 201].includes(response.status), response.text.slice(0, 150))
+      const projectPath = (await projects(left)).find((p) => p.id === projectId).overview.projectDir
+      const link = await request('/api/projects/invites', { ...left, body: { projectPath, maxUses: 2 } })
+      assert.equal(link.status, 201)
+      const url = new URL(link.data.inviteUrl).pathname
+      return { projectId, projectPath, url }
+    }
+    const accept = async (p, cookie) =>
+      assert.equal((await request(p.url + '/accept', { cookie, form: true, body: {} })).status, 303)
+    const p = await create('Leave and recover')
+    const other = await create('Unaffected')
+    const has = async (tab, proj) => (await projects(tab)).some((item) => item.id === proj.projectId)
+    const run = (uid, ...args) => docker(['exec', pool.get(uid).cid, ...args])
+    const del = (tab, proj) => request('/api/projects/' + proj.projectId, { ...tab, method: 'DELETE' })
+    await Promise.all([accept(p, bCookie), accept(p, cCookie)])
+    await accept(other, bCookie)
+    const list = await request(
+      '/api/projects/invites?projectPath=' + encodeURIComponent(p.projectPath),
+      left,
+    )
+    assert.equal(list.data.invites[0].active, false)
+    assert.equal(list.data.invites[0].usedCount, 2)
+    const marker = p.projectPath + '/saved.txt'
+    await run(admin.id, 'touch', marker)
+    await run(admin.id, 'mv', p.projectPath, p.projectPath + '-moved')
+    const missing = await enter(bCookie)
+    assert.deepEqual((await request('/api/me', missing)).data.unavailableSharedProjects, [p.projectId])
+    assert.equal(await has(missing, p), false)
+    assert.equal(await has(missing, other), true)
+    await run(admin.id, 'mv', p.projectPath + '-moved', p.projectPath)
+    await post('workspace/stop', a)
+    const [right, third] = await Promise.all([enter(bCookie), enter(cCookie)])
+    for (const tab of [right, third]) assert.equal(await has(tab, p), true)
+    assert.equal(pool.get(admin.id), null)
+    await enter(a)
+    await run(c.id, 'test', '-f', '/srv/projects/' + p.projectId + '/saved.txt')
+    const leave = await del(right, p)
+    assert.equal(leave.status, 200, leave.text.slice(0, 200))
+    await new Promise((resolve) => setTimeout(resolve, 2300))
+    assert.equal(await has(right, p), false)
+    assert.equal(await has(await enter(bCookie), p), false)
+    assert.equal(await has(right, other), true)
+    assert.equal(await has(third, p), true)
+    assert.equal(await has(left, p), true)
+    assert.equal((await request(p.url, { cookie: bCookie })).status, 410)
+    const removed = await del(left, p)
+    assert.equal(removed.status, 200, removed.text.slice(0, 180))
+    assert.equal((await request(p.url, { cookie: cCookie })).status, 404)
+    assert.equal(store.mounts(c.id).length, 0)
+    assert.equal(await has(left, p), false)
+    assert.equal((await request('/api/projects', third)).status, 409)
+    assert.equal(await has(await enter(cCookie), p), false)
+    await run(c.id, 'test', '!', '-e', '/srv/projects/' + p.projectId)
+    await run(admin.id, 'test', '-f', marker)
+    assert.equal(await has(right, other), true)
+  },
+)
+
+async function assetVolumes(pool) {
+  const names = await docker(['volume', 'ls', '-q', '--filter', 'name=' + pool.prefix + '-asset-'])
+  return names.split('\n').filter(Boolean).sort()
+}
+
+test(
+  'duplicate asset creation, failed database writes and busy snapshots leave no orphaned volumes',
+  liveTest,
+  async (t) => {
+    const { pool, request, a, store } = await fixture(t, true)
+    const body = { kind: 'asset', name: 'Alloy', files: fixtureFiles() }
+    const uploads = await Promise.all(
+      Array.from({ length: 5 }, () => request('/api/resources', { cookie: a, body })),
+    )
+    assert.deepEqual(uploads.map((r) => r.status).sort(), [201, 409, 409, 409, 409])
+    const keep = pool.name('asset', uploads.find((r) => r.status === 201).data.id)
+    assert.deepEqual(await assetVolumes(pool), [keep])
+    const bad = { kind: 'asset', id: id() }
+    await assert.rejects(
+      pool.writeVolume(bad, prepareFiles(bad, fixtureFiles()), async () => {
+        await pool.sweepSnapshots()
+        assert.ok((await assetVolumes(pool)).includes(pool.name('asset', bad.id)))
+        throw Error('database failure')
+      }),
+      /database failure/,
+    )
+    assert.deepEqual(await assetVolumes(pool), [keep])
+    const unused = pool.name('asset', id())
+    const other = pool.name('asset', id())
+    const personal = pool.name('home', id())
+    const label = 'matos.team=' + store.instance
+    await docker(['volume', 'create', '--label', label, unused])
+    await docker(['volume', 'create', '--label', label, personal])
+    await docker(['volume', 'create', '--label', 'matos.team=unrelated', other])
+    const holder = await docker([
+      'create',
+      '--network=none',
+      '--mount',
+      'type=volume,source=' + unused + ',target=/snapshot,readonly',
+      '--entrypoint',
+      'node',
+      pool.image,
+      '-v',
+    ])
+    try {
+      assert.deepEqual(await pool.sweepSnapshots(), { removed: 0, deferred: 1 })
+      assert.deepEqual(await assetVolumes(pool), [keep, unused, other].sort())
+    } finally {
+      await docker(['rm', holder])
+    }
+    assert.deepEqual(await pool.sweepSnapshots(), { removed: 1, deferred: 0 })
+    assert.deepEqual(await assetVolumes(pool), [keep, other].sort())
+    assert.equal(await docker(['volume', 'inspect', '--format', '{{.Name}}', personal]), personal)
+  },
+)
+
+test(
+  'gateway process restarts preserve sessions and project data, clean stale containers and orphaned snapshots',
+  liveTest,
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'matos-restart-'))
+    const db = await AccountStore.open(join(dir, 'gateway'))
+    const admin = await db.register(address, true)
+    const instance = db.instance
+    const prefix = 'matos-team-' + instance
+    db.db.close()
+    const probe = http.createServer()
+    probe.listen(0, '127.0.0.1')
+    await once(probe, 'listening')
+    const port = probe.address().port
+    await new Promise((resolve) => probe.close(resolve))
+    const site = 'http://localhost:' + port
+    const { post, enter, request } = client(port, site)
+    const env = {
+      ...process.env,
+      MATOS_TEAM_DIR: dir,
+      MATOS_TEAM_IMAGE: process.env.MATOS_TEAM_TEST_IMAGE,
+      MATOS_TEAM_PORT: String(port),
+      MATOS_TEAM_ORIGIN: site,
+      MATOS_TEAM_CPUS: '2',
+      MATOS_TEAM_MEMORY: '4g',
+    }
+    const containers = () => docker(['ps', '-aq', '--filter', 'label=matos.team=' + instance])
+    let child
+    const stop = async (signal) => {
+      if (!child || child.exitCode !== null || child.signalCode !== null) return
+      const end = once(child, 'exit')
+      child.kill(signal)
+      const [code, killed] = await end
+      if (signal === 'SIGTERM') assert.equal(code, 0)
+      else assert.equal(killed, signal)
+    }
+    t.after(async () => {
+      await stop('SIGTERM')
+      for (const cid of (await containers()).split('\n').filter(Boolean)) await docker(['rm', '-f', cid])
+      await cleanupDeployment(prefix)
+      await rm(dir, { recursive: true, force: true })
+    })
+    async function start() {
+      child = spawn(
+        'bash',
+        [fileURLToPath(new URL('../../deploy.sh', import.meta.url)), '--multi-user', 'serve'],
+        {
+          env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
+      let logs = ''
+      child.stderr.on('data', (s) => (logs += s))
+      await new Promise((resolve, reject) => {
+        child.once('error', reject)
+        child.once('exit', () => reject(Error('gateway exited before ready ' + logs.slice(-300))))
+        child.stdout.on('data', (s) => {
+          if (s.toString().includes('MatOS team ready')) resolve()
+        })
+      })
+    }
+    await start()
+    const a = (await post('login', '', address)).cookie
+    const asset = (
+      await post('resources', a, { kind: 'asset', name: 'Alloy', files: fixtureFiles() }, 201)
+    ).data.id
+    const tab = await enter(a)
+    const projectId = id()
+    const created = await request('/api/projects', {
+      ...tab,
+      body: { id: projectId, name: 'Persistent', metadata: { kind: 'prototype' } },
+    })
+    assert.ok([200, 201].includes(created.status))
+    const project = async () =>
+      (await request('/api/projects', tab)).data.projects.find((p) => p.id === projectId)
+    const path = (await project()).overview.projectDir + '/marker'
+    const marker = id()
+    await docker(['exec', await containers(), 'sh', '-ec', 'echo "$1" > "$2"', 'sh', marker, path])
+    for (const signal of ['SIGTERM', 'SIGKILL']) {
+      const cid = await containers()
+      assert.match(cid, /^[a-f0-9]{12}$/)
+      await stop(signal)
+      assert.equal(await containers(), signal === 'SIGKILL' ? cid : '')
+      const orphan = prefix + '-asset-' + id()
+      await docker(['volume', 'create', '--label', 'matos.team=' + instance, orphan])
+      await start()
+      assert.equal(await containers(), '')
+      assert.deepEqual(await assetVolumes({ prefix }), [prefix + '-asset-' + asset])
+      assert.equal((await request('/api/team', { cookie: a })).data.user.id, admin.id)
+      assert.equal((await request('/api/projects', tab)).status, 409)
+      await enter(a)
+      assert.notEqual(await containers(), cid)
+      assert.equal((await project()).id, projectId)
+      assert.equal(await docker(['exec', await containers(), 'cat', path]), marker)
+      assert.match((await request('/api/matos/assets?refresh=1', tab)).text, /alloy-notes/)
+    }
+  },
+)
+
+test('direct project members can leave independently, owner deletion cancels invitations and accepted access', async (t) => {
+  const f = await fixture(t)
+  const { store, post, admin, b, a, bCookie } = f
+  const { c, cCookie } = await thirdMember(f)
+  const resourceId = (await post('resources', a, { kind: 'project', name: 'Direct project' }, 201)).data
+    .id
+  for (const [email, cookie] of [
+    [peer.email, bCookie],
+    [c.email, cCookie],
+  ]) {
+    await post('invite', a, { resourceId, email })
+    await post('accept', cookie, { resourceId })
+  }
+  assert.deepEqual(store.detachProject(b.id, resourceId), [b.id])
+  assert.equal(store.mounts(c.id).length, 1)
+  assert.equal(store.mounts(admin.id).length, 1)
+  assert.equal(store.mounts(b.id).length, 0)
+  await post('invite', a, { resourceId, email: peer.email })
+  assert.deepEqual(new Set(store.detachProject(admin.id, resourceId)), new Set([c.id, admin.id]))
+  assert.equal(store.mounts(c.id).length, 0)
+  assert.equal(store.accessible(b.id, true).length, 0)
+  assert.equal(store.members(resourceId).length, 0)
 })

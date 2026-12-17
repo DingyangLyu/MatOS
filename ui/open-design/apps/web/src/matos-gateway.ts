@@ -5,6 +5,7 @@ export interface MatOSGatewayInfo {
   username: string;
   scopeRef: string;
   isAdmin: boolean;
+  unavailableSharedProjects?: string[];
 }
 
 let cached: MatOSGatewayInfo | null | undefined;
@@ -15,12 +16,15 @@ async function probeMatOSGateway(): Promise<MatOSGatewayInfo | null> {
   try {
     const resp = await fetch('/api/me', { headers: { accept: 'application/json' } });
     if (!resp.ok) return null;
-    const body = (await resp.json()) as { username?: unknown; scopeRef?: unknown; isAdmin?: unknown };
+    const body = (await resp.json()) as { username?: unknown; scopeRef?: unknown; isAdmin?: unknown; unavailableSharedProjects?: unknown };
     if (typeof body.username !== 'string' || typeof body.scopeRef !== 'string') return null;
     return {
       username: body.username,
       scopeRef: body.scopeRef,
       isAdmin: body.isAdmin === true,
+      unavailableSharedProjects: Array.isArray(body.unavailableSharedProjects)
+        ? body.unavailableSharedProjects.filter((id): id is string => typeof id === 'string')
+        : [],
     };
   } catch {
     return null;

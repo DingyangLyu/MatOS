@@ -364,11 +364,23 @@ export function DesignsTab({
 		setRenameTarget(null);
 		setRenameInput("");
 	};
+	const leavingProject = (project: Project) => !!gateway && isSharedWithMeProject(project);
+	const missingShares = sub === "shared" && !!gateway?.unavailableSharedProjects?.length;
+	const leaveLabel = zh ? "退出共享" : "Leave project";
+	const deleteNotice = zh
+		? "删除自己的项目会撤销该项目的全部邀请及相关资产授权。退出共享只影响自己。受影响的工作区会重启，请先保存任务。"
+		: "Deleting your project revokes its project and asset invites. Leaving affects only your access. Save your work before affected workspaces restart.";
 	const handleDeleteProject = (project: Project) => {
+		const leave = leavingProject(project);
+		const question = leave
+			? zh
+				? "退出「" + project.name + "」会重新加载工作区，请先保存任务。项目文件和其他成员不受影响。"
+				: "Leave " + project.name + "? Save work before your workspace reloads. Other members keep access."
+			: t("designs.deleteConfirm", { name: project.name }) + (gateway ? " " + deleteNotice : "");
 		setConfirmTarget({
-			title: t("designs.deleteTitle"),
-			message: t("designs.deleteConfirm", { name: project.name }),
-			confirmLabel: t("designs.menuDelete"),
+			title: leave ? leaveLabel : t("designs.deleteTitle"),
+			message: question,
+			confirmLabel: leave ? leaveLabel : t("designs.menuDelete"),
 			onConfirm: () => onDelete(project.id),
 		});
 	};
@@ -388,7 +400,7 @@ export function DesignsTab({
 		if (ids.length === 0) return;
 		setConfirmTarget({
 			title: t("designs.deleteTitle"),
-			message: t("designs.deleteSelectedConfirm", { n: ids.length }),
+			message: t("designs.deleteSelectedConfirm", { n: ids.length }) + (gateway ? " " + deleteNotice : ""),
 			confirmLabel: t("designs.deleteSelected"),
 			onConfirm: async () => {
 				const results = await Promise.all(
@@ -617,7 +629,14 @@ export function DesignsTab({
 					</div>
 				</div>
 			</div>
-			{filtered.length === 0 ? (
+			{missingShares ? (
+				<p className="designs-invite-import-error" role="status">
+					{zh
+						? "部分共享项目暂时无法打开。请联系所有者检查原目录，恢复后从团队主页重新进入工作区。"
+						: "Some shared projects are unavailable. Ask the owner to check the original folders, then reopen your workspace from the team page."}
+				</p>
+			) : null}
+			{filtered.length === 0 && missingShares && !filter ? null : filtered.length === 0 ? (
 				<div className="tab-empty">
 					{projects.length === 0 ? (
 						<div className="designs-empty-state">
@@ -750,7 +769,7 @@ export function DesignsTab({
 												}}
 											>
 												<Icon name="close" size={12} />
-												<span>{t("designs.menuDelete")}</span>
+												<span>{leavingProject(p) ? leaveLabel : t("designs.menuDelete")}</span>
 											</button>
 										</div>
 									) : null}
@@ -873,8 +892,8 @@ export function DesignsTab({
 												>
 													<button
 														className="design-card-close"
-														title={t("designs.deleteTitle")}
-														aria-label={t("designs.deleteAria", {
+														title={leavingProject(p) ? leaveLabel : t("designs.deleteTitle")}
+														aria-label={leavingProject(p) ? leaveLabel : t("designs.deleteAria", {
 															name: p.name,
 														})}
 														onClick={(e) => {

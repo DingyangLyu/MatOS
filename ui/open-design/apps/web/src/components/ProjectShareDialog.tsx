@@ -137,7 +137,8 @@ export function ProjectShareDialog({
   const [invites, setInvites] = useState<ProjectInvite[]>([]);
   const [maxUses, setMaxUses] = useState(8);
   const [expiresInDays, setExpiresInDays] = useState(7);
-  const [inviteUrl, setInviteUrl] = useState<string | null>(null);
+  const [created, setCreated] = useState<{ id: string; url: string } | null>(null);
+  const [now, setNow] = useState(Date.now);
   const [busy, setBusy] = useState<'load' | 'create' | string | null>('load');
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -153,6 +154,7 @@ export function ProjectShareDialog({
       const body = await readJson<{ invites?: ProjectInvite[] }>(
         await fetch(listUrl, { headers: { accept: 'application/json' } }),
       );
+      setNow(Date.now());
       setInvites(projectPath ? (body.invites ?? []) : []);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -173,17 +175,29 @@ export function ProjectShareDialog({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [busy, onClose]);
 
-  const activeInvites = useMemo(
-    () => invites.filter((invite) => invite.active && !invite.revokedAt),
-    [invites],
-  );
+  // Used or expired links still carry existing grants. Keep revoke available.
+  const visibleInvites = useMemo(() => invites.filter((invite) => !invite.revokedAt), [invites]);
+  const invitationStatus = (invite: ProjectInvite) => {
+    if (invite.expiresAt && Date.parse(invite.expiresAt) <= now) return zh ? '已过期' : 'Expired';
+    if (invite.usedCount >= invite.maxUses) return zh ? '已满额' : 'Full';
+    return invite.active ? '' : (zh ? '已失效' : 'Inactive');
+  };
+  const inviteUrl = created && visibleInvites.some((i) => i.id === created.id && !invitationStatus(i))
+    ? created.url : null;
+  useEffect(() => {
+    const expiries = visibleInvites.map((invite) => Date.parse(invite.expiresAt ?? '')).filter((ms) => ms > now);
+    if (!expiries.length) return;
+    const delay = Math.max(0, Math.min(...expiries) - Date.now());
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.min(2_147_483_647, delay));
+    return () => window.clearTimeout(timer);
+  }, [now, visibleInvites]);
 
   const createInvite = async () => {
     if (!projectPath || busy || (assetOnly && effectiveSelectedAssetCount === 0)) return;
     setBusy('create');
     setError(null);
     setNotice(null);
-    setInviteUrl(null);
+    setCreated(null);
     try {
       const body = await readJson<{ invite: ProjectInvite; inviteUrl: string }>(
         await fetch(apiBase, {
@@ -206,7 +220,7 @@ export function ProjectShareDialog({
         body.inviteUrl,
         window.location.origin,
       );
-      setInviteUrl(canonicalUrl);
+      setCreated({ id: body.invite.id, url: canonicalUrl });
       const copied = await copyText(canonicalUrl);
       if (copied) setNotice(copy.copied);
     } catch (cause) {
@@ -225,7 +239,7 @@ export function ProjectShareDialog({
         await fetch(`${apiBase}/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
       );
       setInvites((current) => current.map((row) => row.id === id ? body.invite : row));
-      setInviteUrl(null);
+      setCreated(null);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -290,7 +304,7 @@ export function ProjectShareDialog({
               </button>
             </div>
           ) : null}
-          {notice ? <div className={styles.notice}><Icon name="check" size={14} /> {notice}</div> : null}
+          {notice && inviteUrl ? <div className={styles.notice}><Icon name="check" size={14} /> {notice}</div> : null}
           <p className={styles.restartHint}><Icon name="info" size={13} /> {copy.restart}</p>
 
           <div className={styles.sectionHead}>
@@ -300,13 +314,16 @@ export function ProjectShareDialog({
             </button>
           </div>
           {busy === 'load' ? <div className={styles.empty}>{t('assets.loading')}</div> : null}
-          {busy !== 'load' && activeInvites.length === 0 ? <div className={styles.empty}>{copy.empty}</div> : null}
+          {busy !== 'load' && visibleInvites.length === 0 ? <div className={styles.empty}>{copy.empty}</div> : null}
           <div className={styles.inviteList}>
-            {activeInvites.map((invite) => (
+            {visibleInvites.map((invite) => (
               <div key={invite.id} className={styles.inviteRow}>
                 <span>
                   <strong>{invite.projectLabel || invite.label || projectName}</strong>
-                  <small>{invite.usedCount}/{invite.maxUses} {copy.used}{invite.expiresAt ? ` · ${new Date(invite.expiresAt).toLocaleString()}` : ''}</small>
+                  <small>
+                    {[invitationStatus(invite), invite.usedCount + '/' + invite.maxUses + ' ' + copy.used].filter(Boolean).join(' · ')}
+                    {invite.expiresAt ? ` · ${new Date(invite.expiresAt).toLocaleString()}` : ''}
+                  </small>
                 </span>
                 <button type="button" onClick={() => void revoke(invite.id)} disabled={busy !== null}>
                   <Icon name="trash" size={13} /> {copy.revoke}

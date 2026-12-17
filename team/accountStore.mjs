@@ -1,6 +1,6 @@
 // Public team subset of the MatOS gateway. Access is checked against SQLite,
 // never against a role or workspace id supplied by a browser.
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { mkdir, chmod } from 'node:fs/promises'
 import { join } from 'node:path'
 import { hashGatewayPassword, verifyGatewayPassword, burnGatewayPasswordVerification } from './auth.ts'
@@ -36,6 +36,8 @@ function checkPassword(s) {
     '密码长度为 12 至 256 个字符',
   )
 }
+const linkUses =
+  '(SELECT COUNT(*) FROM redemptions WHERE link_id=l.id)+COALESCE((SELECT total FROM departures WHERE link_id=l.id),0)'
 const userFields = 'id,email,name,role,status,created_at,version'
 export class AccountStore {
   static async open(dir) {
@@ -59,6 +61,7 @@ export class AccountStore {
         'CREATE INDEX IF NOT EXISTS user_memberships ON members(user_id)',
         "CREATE TABLE IF NOT EXISTS links (id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id),kind TEXT NOT NULL CHECK(kind IN ('project','asset')),project TEXT NOT NULL,folder TEXT NOT NULL,label TEXT NOT NULL,asset_refs TEXT NOT NULL,token TEXT NOT NULL UNIQUE,limit_uses INTEGER NOT NULL,created INTEGER NOT NULL,expires INTEGER NOT NULL,revoked INTEGER)",
         'CREATE TABLE IF NOT EXISTS redemptions (link_id TEXT REFERENCES links(id),user_id TEXT REFERENCES users(id),created INTEGER NOT NULL,PRIMARY KEY(link_id,user_id))',
+        'CREATE TABLE IF NOT EXISTS departures (link_id TEXT PRIMARY KEY REFERENCES links(id),total INTEGER NOT NULL)',
         'CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY,at INTEGER NOT NULL,actor TEXT,action TEXT NOT NULL,target TEXT,resource TEXT)',
         'CREATE TABLE IF NOT EXISTS usage (user_id TEXT PRIMARY KEY REFERENCES users(id),tokens INTEGER NOT NULL,sessions INTEGER NOT NULL,messages INTEGER NOT NULL,tools INTEGER NOT NULL,day_from TEXT,day_to TEXT,refreshed INTEGER NOT NULL)',
       ].join(';\n'),
@@ -202,7 +205,11 @@ export class AccountStore {
     )
   }
   workspaceSession(sid) {
-    const key = secret()
+    // Several tabs may open the same login concurrently. A new handoff must
+    // not silently invalidate a sibling tab's workspace cookie.
+    const key = createHmac('sha256', this.signingKey)
+      .update('workspace-session:' + sid)
+      .digest('hex')
     this.run('UPDATE sessions SET workspace_key=? WHERE id=?', digest(key), sid)
     requireThat(this.session(key, true), 401, '请重新登录')
     return key
@@ -211,10 +218,20 @@ export class AccountStore {
     this.run('DELETE FROM sessions WHERE id=?', session.sid)
     this.log(session.id, 'logout')
   }
+  assertResourceAvailable(uid, resource) {
+    this.active(uid)
+    if (resource.kind !== 'asset') return
+    const exists = this.mounts(uid).some(
+      (row) =>
+        row.asset_ref === resource.assetRef ||
+        row.refs?.some((ref) => ref.split('@')[0] === resource.assetRef),
+    )
+    requireThat(!exists, 409, '已有相同标识的资产')
+  }
   createResource(uid, resource) {
     const { id: rid, name, kind, assetRef } = resource
     this.db.transaction(() => {
-      this.active(uid)
+      this.assertResourceAvailable(uid, resource)
       this.run(
         'INSERT INTO resources VALUES (?,?,?,?,?,?)',
         rid,
@@ -269,12 +286,7 @@ export class AccountStore {
       const item = this.accessible(uid, true).find((r) => r.id === rid && r.access === 'invited')
       requireThat(item, 403, '邀请无效或已撤销')
       if (accept) {
-        if (item.kind === 'asset')
-          requireThat(
-            !this.accessible(uid).some((r) => r.asset_ref === item.asset_ref),
-            409,
-            '已有相同标识的资产',
-          )
+        this.assertResourceAvailable(uid, { kind: item.kind, assetRef: item.asset_ref })
         this.run("UPDATE members SET status='accepted' WHERE resource_id=? AND user_id=?", rid, uid)
       } else this.run('DELETE FROM members WHERE resource_id=? AND user_id=?', rid, uid)
       this.log(uid, item.kind + (accept ? '.accept' : '.decline'), uid, rid)
@@ -318,30 +330,35 @@ export class AccountStore {
   }
   links(uid, kind) {
     return this.all(
-      'SELECT l.*, (SELECT COUNT(*) FROM redemptions WHERE link_id=l.id) AS uses FROM links l WHERE owner=? AND kind=? AND revoked IS NULL ORDER BY created DESC',
+      'SELECT l.*, ' +
+        linkUses +
+        ' AS uses FROM links l WHERE owner=? AND kind=? AND revoked IS NULL ORDER BY created DESC',
       uid,
       kind,
     )
   }
-  preview(token) {
+  preview(token, now = Date.now()) {
     const link = this.one(
-      "SELECT l.*,u.email,(SELECT COUNT(*) FROM redemptions WHERE link_id=l.id) AS uses FROM links l JOIN users u ON u.id=l.owner WHERE token=? AND l.revoked IS NULL AND u.status='active'",
+      'SELECT l.*,u.email,' +
+        linkUses +
+        " AS uses FROM links l JOIN users u ON u.id=l.owner WHERE token=? AND l.revoked IS NULL AND u.status='active'",
       digest(token),
     )
     requireThat(link, 404, '邀请无效或已撤销')
+    if (now !== null) this.assertJoinable(link, now)
     return link
   }
-  redeem(uid, kind, token) {
+  assertJoinable(link, now) {
+    requireThat(link.expires > now, 410, '邀请已过期')
+    requireThat(link.uses < link.limit_uses, 410, '邀请使用次数已满')
+  }
+  redeem(uid, kind, token, now = Date.now()) {
     return this.db.transaction(() => {
       this.active(uid)
-      const link = this.preview(token)
+      const link = this.preview(token, null)
       requireThat(link.kind === kind && link.owner !== uid, 403, '无法接受这份邀请')
       if (this.one('SELECT 1 FROM redemptions WHERE user_id=? AND link_id=?', uid, link.id)) return false
-      requireThat(
-        link.expires > Date.now() && link.uses < link.limit_uses,
-        410,
-        '邀请已过期或使用次数已满',
-      )
+      this.assertJoinable(link, now)
       if (kind === 'project')
         requireThat(
           !this.mounts(uid).some((r) => r.mountId === link.project || r.id === link.project),
@@ -350,10 +367,12 @@ export class AccountStore {
         )
       else {
         const existing = new Set(
-          this.mounts(uid).flatMap((row) => row.refs ?? (row.asset_ref ? [row.asset_ref] : [])),
+          this.mounts(uid)
+            .flatMap((row) => row.refs ?? (row.asset_ref ? [row.asset_ref] : []))
+            .map((ref) => ref.split('@')[0]),
         )
         requireThat(
-          !JSON.parse(link.asset_refs).some((ref) => existing.has(ref)),
+          !JSON.parse(link.asset_refs).some((ref) => existing.has(ref.split('@')[0])),
           409,
           '已有相同资产授权',
         )
@@ -375,6 +394,75 @@ export class AccountStore {
       this.log(uid, kind + '.revoke', null, linkId)
       return targets
     })
+  }
+  // The owner can revoke every link originating in a project. A recipient
+  // can only release their own memberships, never another user's directory.
+  detachProject(uid, projectId) {
+    return this.db.transaction(() => {
+      this.active(uid)
+      const targets = new Set()
+      const issued = this.all(
+        'SELECT id FROM links WHERE owner=? AND project=? AND revoked IS NULL',
+        uid,
+        projectId,
+      )
+      for (const { id } of issued) {
+        for (const member of this.all('SELECT user_id FROM redemptions WHERE link_id=?', id))
+          targets.add(member.user_id)
+        this.run('UPDATE links SET revoked=? WHERE id=?', Date.now(), id)
+      }
+      const incoming = this.all(
+        "SELECT l.id FROM redemptions r JOIN links l ON l.id=r.link_id WHERE r.user_id=? AND l.project=? AND l.kind='project' AND l.revoked IS NULL",
+        uid,
+        projectId,
+      )
+      for (const { id } of incoming) {
+        // Releasing a mount must not reactivate a single-use invitation.
+        this.run(
+          'INSERT INTO departures VALUES (?,1) ON CONFLICT(link_id) DO UPDATE SET total=total+1',
+          id,
+        )
+        this.run('DELETE FROM redemptions WHERE link_id=? AND user_id=?', id, uid)
+      }
+      const direct = this.one("SELECT owner FROM resources WHERE kind='project' AND id=?", projectId)
+      if (direct?.owner === uid) {
+        for (const m of this.members(projectId)) if (m.status === 'accepted') targets.add(m.id)
+        // Keep the source volume for the administrator to recover, as with
+        // native projects backed by directories outside the daemon catalog.
+        this.run('DELETE FROM resources WHERE id=?', projectId)
+      } else if (direct) {
+        const membership = this.one(
+          'SELECT status FROM members WHERE resource_id=? AND user_id=?',
+          projectId,
+          uid,
+        )
+        if (membership) {
+          this.run('DELETE FROM members WHERE resource_id=? AND user_id=?', projectId, uid)
+          if (membership.status === 'accepted') targets.add(uid)
+        }
+      }
+      if (incoming.length || direct?.owner === uid) targets.add(uid)
+      if (issued.length || targets.size)
+        this.log(
+          uid,
+          targets.has(uid) && direct?.owner !== uid ? 'project.leave' : 'project.unshare',
+          null,
+          projectId,
+        )
+      return [...targets]
+    })
+  }
+  retainAsset(id, now = Date.now()) {
+    // Expiration only closes new admissions. Never discard a snapshot in use,
+    // even if a member or owner has temporarily been disabled.
+    return !!this.one(
+      "SELECT 1 FROM resources WHERE kind='asset' AND id=? UNION ALL " +
+        "SELECT 1 FROM links l WHERE l.kind='asset' AND l.id=? AND l.revoked IS NULL AND " +
+        '(l.expires>? OR EXISTS(SELECT 1 FROM redemptions r WHERE r.link_id=l.id)) LIMIT 1',
+      id,
+      id,
+      now,
+    )
   }
   mounts(uid) {
     const direct = this.accessible(uid)

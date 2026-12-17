@@ -3,7 +3,7 @@ import http from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { createGatewaySession, verifyGatewaySession } from './auth.ts'
 import { id, secret, digest, Problem, requireThat } from './accountStore.mjs'
-import { relayAgent, readWorkspace } from './workspaces.mjs'
+import { relayAgent, readWorkspace, workspaceRequest } from './workspaces.mjs'
 
 const ttl = 12 * 60 * 60 * 1000
 function fail(status, message) {
@@ -109,6 +109,20 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
   const tickets = new Map()
   const open = new Map()
   const attempts = new Map()
+  // Serialize project deletion, grant creation and acceptance for the same
+  // account. Do not hold a database transaction across a container operation.
+  const changes = new Map()
+  function change(uid, fn) {
+    const previous = changes.get(uid) ?? Promise.resolve()
+    const next = previous
+      .catch(() => {})
+      .then(fn)
+      .finally(() => {
+        if (changes.get(uid) === next) changes.delete(uid)
+      })
+    changes.set(uid, next)
+    return next
+  }
   function limit(key, n) {
     const current = clock()
     const entry = attempts.get(key)
@@ -120,7 +134,28 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
       if (actor.id === uid && (!sid || actor.sid === sid)) client.destroy()
     }
   }
+  const recovering = new Map()
+  // Share one recovery between tabs, including requests arriving while
+  // docker run is starting. A deliberate stop cancels that recovery.
+  function recover(uid, target) {
+    const pending = recovering.get(uid)
+    if (pending?.target === target) return pending.promise
+    if (pool.get(uid) !== target) return Promise.resolve(null)
+    const recovery = { target }
+    recovering.set(uid, recovery)
+    recovery.promise = (async () => {
+      if (!(await pool.exited(target)) || recovering.get(uid) !== recovery || pool.get(uid) !== target)
+        return null
+      return pool.ensure(uid)
+    })()
+      .catch(() => null)
+      .finally(() => {
+        if (recovering.get(uid) === recovery) recovering.delete(uid)
+      })
+    return recovery.promise
+  }
   const refresh = async (uid) => {
+    recovering.delete(uid)
     closeStreams(uid)
     await pool.invalidate(uid)
   }
@@ -148,7 +183,7 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
     const stats = await readWorkspace(target, '/api/matos/user-stats')
     if (pool.get(uid) === target) store.saveUsage(uid, stats)
   }
-  function proxy(req, res, target, user) {
+  function proxy(req, res, target, user, retried = false) {
     const upstream = http.request(
       {
         method: req.method,
@@ -176,12 +211,27 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
       open.delete(res)
       upstream.destroy()
     })
-    upstream.on('error', () => {
+    upstream.once('error', async () => {
+      if (res.headersSent || res.destroyed) return res.destroy()
+      // A crashed container may have disappeared under an existing browser
+      // session. Never replay a write or restart an explicitly stopped session.
+      if (!retried && ['GET', 'HEAD'].includes(req.method)) {
+        try {
+          const valid = () => store.session(cookie(req, workName), true)?.sid === user.sid
+          if (valid()) {
+            const replacement = await recover(user.id, target)
+            if (replacement && valid() && !res.destroyed && pool.get(user.id) === replacement)
+              return proxy(req, res, replacement, user, true)
+          }
+        } catch {
+          /* The user can always explicitly reopen from the gateway. */
+        }
+      }
       if (!res.headersSent && !res.destroyed)
         json(res, { error: '工作区已停止，请从团队主页重新进入' }, 502)
-      else res.destroy()
     })
-    req.pipe(upstream)
+    if (retried) upstream.end()
+    else req.pipe(upstream)
   }
   async function issueTicket(req, user) {
     await pool.ensure(user.id)
@@ -206,7 +256,7 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
   function linkView(l) {
     return {
       id: l.id,
-      active: !l.revoked,
+      active: !l.revoked && l.expires > clock() && l.uses < l.limit_uses,
       label: l.label,
       projectLabel: l.label,
       createdAt: new Date(l.created).toISOString(),
@@ -221,6 +271,7 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
     if (match[2] && req.method === 'POST') {
       const recipients = store.revokeLink(user.id, kind, match[2])
       await Promise.all(recipients.map(refresh))
+      if (kind === 'asset') await pool.sweepSnapshots()
       return json(res, { invite: { id: match[2], revokedAt: new Date().toISOString(), active: false } })
     }
     if (req.method === 'GET') {
@@ -279,26 +330,55 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
         400,
         '请选择有效的资产',
       )
-      await pool.snapshot(target, path, refs, key)
     }
-    requireThat(
-      store.session(cookie(req, workName), true)?.sid === user.sid && pool.get(user.id) === target,
-      403,
-      '工作区已更新，请重试',
-    )
-    const token = store.newLink(
-      user.id,
-      kind,
-      { id: project.id, folder: path.slice(prefix.length) },
-      String(project.name).slice(0, 150),
-      refs,
-      uses,
-      hours,
-      key,
-    )
+    const commit = () => {
+      requireThat(
+        store.session(cookie(req, workName), true)?.sid === user.sid && pool.get(user.id) === target,
+        403,
+        '工作区已更新，请重试',
+      )
+      return store.newLink(
+        user.id,
+        kind,
+        { id: project.id, folder: path.slice(prefix.length) },
+        String(project.name).slice(0, 150),
+        refs,
+        uses,
+        hours,
+        key,
+      )
+    }
+    const token = kind === 'asset' ? await pool.snapshot(target, path, refs, key, commit) : commit()
     const invite = store.links(user.id, kind).find((l) => l.id === key)
     const link = (kind === 'asset' ? '/asset-invite/' : '/invite/') + token
     return json(res, { invite: linkView(invite), inviteUrl: origin + link }, 201)
+  }
+  async function deleteProject(req, res, user, projectId) {
+    const uid = user.id
+    const current = pool.get(uid)
+    requireThat(
+      current && store.session(cookie(req, workName), true)?.sid === user.sid,
+      409,
+      '请重新进入工作区',
+    )
+    // Fail closed: invalidate grants before removing the owner's catalog entry.
+    // A failed daemon operation must never leave a live grant with no owner UI.
+    const targets = store.detachProject(uid, projectId)
+    const self = targets.includes(uid)
+    await Promise.all(targets.filter((id) => id !== uid).map(refresh))
+    try {
+      const deleted = await workspaceRequest(
+        current,
+        'DELETE',
+        '/api/projects/' + encodeURIComponent(projectId),
+      )
+      requireThat(deleted.ok === true, 502, '项目删除失败')
+    } finally {
+      if (self) await refresh(uid)
+      await pool.sweepSnapshots()
+    }
+    if (self) await pool.ensure(uid)
+    return json(res, { ok: true })
   }
   async function workspace(req, res, url) {
     if (
@@ -335,6 +415,26 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
         return pages.redirect(res, origin + '/matos')
       fail(401, '请从登录页进入工作区')
     }
+    const deletion = req.method === 'DELETE' && /^\/api\/projects\/([^/]+)\/?$/i.exec(url.pathname)
+    if (deletion) {
+      requireThat(req.headers.origin === url.origin, 403, '请求来源无效')
+      let projectId
+      try {
+        projectId = decodeURIComponent(deletion[1])
+      } catch {
+        fail(400, '无效的项目 ID')
+      }
+      requireThat(
+        /^[a-zA-Z0-9._-]{1,128}$/.test(projectId) && !/^\.+$/.test(projectId),
+        400,
+        '无效的项目 ID',
+      )
+      return change(user.id, () => deleteProject(req, res, user, projectId))
+    }
+    if (recovering.has(user.id) && ['GET', 'HEAD'].includes(req.method)) {
+      await recovering.get(user.id).promise
+      requireThat(store.session(cookie(req, workName), true)?.sid === user.sid, 401, '请重新登录')
+    }
     const target = pool.get(user.id)
     if (!target && req.method === 'GET' && req.headers['sec-fetch-mode'] === 'navigate')
       return pages.redirect(res, origin + '/matos')
@@ -351,9 +451,10 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
         isAdmin: user.role === 'admin',
         userId: user.id,
         scopeRef: 'user:' + user.email,
+        unavailableSharedProjects: target.unavailable ?? [],
       })
     const match = url.pathname.match(/^\/api\/(projects|assets)\/invites(?:\/([a-f0-9]{32})\/revoke)?$/)
-    if (match) return workspaceLinks(req, res, url, user, target, match)
+    if (match) return change(user.id, () => workspaceLinks(req, res, url, user, target, match))
     return proxy(req, res, target, user)
   }
   async function handle(req, res) {
@@ -392,6 +493,7 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
     const get = req.method === 'GET'
     const link = route.match(/^\/(asset-invite|invite)\/([a-f0-9]{64})(\/accept)?$/)
     const registrationEnabled = allowRegistration
+    if (get && link && !link[3] && !user) store.preview(link[2], clock())
     if (get && route === '/api/team')
       return json(res, user ? view(user) : { user: null, allowRegistration })
     if (get && route === '/register' && allowRegistration) return pages.registerPage(res)
@@ -420,7 +522,7 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
       return pages.admin(res, route, view(user))
     }
     if (get && link && user && !link[3]) {
-      const preview = store.preview(link[2])
+      const preview = store.preview(link[2], clock())
       requireThat(preview.kind === (link[1] === 'invite' ? 'project' : 'asset'), 404, '邀请类型无效')
       return pages.inviteLanding(res, preview, route + '/accept')
     }
@@ -484,8 +586,10 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
       return json(res, { ok: true })
     }
     if (link?.[3]) {
-      if (store.redeem(user.id, link[1] === 'invite' ? 'project' : 'asset', link[2]))
-        await refresh(user.id)
+      await change(user.id, async () => {
+        if (store.redeem(user.id, link[1] === 'invite' ? 'project' : 'asset', link[2], clock()))
+          await refresh(user.id)
+      })
       return pages.redirect(res, '/matos')
     }
     const action = route.match(/^\/admin\/users\/(approve|reject|disable|enable|reopen)$/)
@@ -538,15 +642,10 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
         const resource = { id: id(), kind: body.kind, name }
         requireThat(['asset', 'project'].includes(resource.kind), 400, '请选择资源类型')
         limit('create:' + uid, 15)
-        await pool.prepare(resource, body.files)
-        if (resource.assetRef)
-          requireThat(
-            !store.accessible(uid).some((r) => r.asset_ref === resource.assetRef),
-            409,
-            '已有相同标识的资产',
-          )
-        store.createResource(uid, resource)
-        await refresh(uid)
+        await change(uid, async () => {
+          await pool.prepare(resource, body.files, uid)
+          await refresh(uid)
+        })
         return json(res, { id: resource.id }, 201)
       }
       case '/api/invite':
@@ -599,6 +698,7 @@ export function createTeamServer({ store, pool, origin, allowRegistration = true
     if (sampling) return
     sampling = true
     try {
+      await pool.sweepSnapshots?.()
       for (const uid of pool.running?.keys() ?? []) {
         if (!server.listening) break
         await usage(uid).catch(() => {})
