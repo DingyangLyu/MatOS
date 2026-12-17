@@ -241,7 +241,7 @@ On first visit, the welcome page asks for a DeepSeek API key if you did not give
 | `./deploy.sh report` | Bundle diagnostics for whoever helps you troubleshoot |
 | `./deploy.sh uninstall` | Stop the service and remove autostart; files and data are kept |
 
-Every check and failure prints a code (`C01`–`C18`, `I01`–`I06`, `R01`–`R03`, `A01`). The [deployment guide](docs/deploy.md) (Chinese) explains each code and its fix, plus upgrades, backup and migration.
+Every check and failure prints a code (`C01`–`C18`, `I01`–`I07`, `R01`–`R03`, `A01`). The [deployment guide](docs/deploy.md) (Chinese) explains each code and its fix, plus upgrades, backup and migration.
 
 <details>
 <summary><strong>Manual setup</strong> (system Node.js 24 and Bun 1.3.14)</summary>

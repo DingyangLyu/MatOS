@@ -236,9 +236,9 @@ Ubuntu/Debian：`sudo apt install git`；RHEL/Rocky/麒麟：`sudo yum install g
 - 没有 root：`conda install -c conda-forge gcc gxx make`，激活该 conda 环境后再运行 `./deploy.sh`
 
 <a id="c07"></a>
-### C07 Node.js 24 / <a id="c08"></a>C08 Bun 1.3.14
+### C07 Node.js 24 和 npm / <a id="c08"></a>C08 Bun 1.3.14
 
-WARN 表示系统里没有合适的版本，部署时会自动下载到 `toolchain_dir`，无需处理。下载失败见 [I01](#i01)。
+C07 会分别运行 `node --version` 和 `npm --version`。只有 Node.js 24 和 npm 都可用才会复用已有安装。若系统缺少其中之一，部署时会下载并校验完整的私有工具链，再启用它。C08 会检查 Bun 版本。下载失败见 [I01](#i01)。
 
 <a id="c09"></a>
 ### C09 程序目录磁盘空间 / <a id="c10"></a>C10 数据目录磁盘空间
@@ -313,6 +313,18 @@ WARN 表示系统里没有合适的版本，部署时会自动下载到 `toolcha
 ### I06 其他安装错误
 
 脚本没认出来的错误。屏幕上会显示日志最后 30 行和完整日志的位置（`.matos/deploy/setup-*.log`）。需要帮助时运行 `./deploy.sh report`，在 GitHub 提 issue 时附上生成的诊断包。
+
+<a id="i07"></a>
+### I07 Node.js 或 npm 无法运行
+
+如果旧版安装器提示 `I06` 且日志包含 `No such file or directory: 'npm'`，请使用修订后的部署脚本运行以下命令。
+
+~~~sh
+./deploy.sh check --offline-check
+./deploy.sh --reinstall
+~~~
+
+旧版在部分 Ubuntu 22.04 环境下解压 Node.js 时，会把 npm 相对链接解析到错误的目录。首次安装中断后，即使 `node` 可以运行，也可能缺少 npm。新版会重新检查两者，在临时目录完成校验，并保留损坏的旧目录用于检查。无需升级 Python 或更换操作系统。
 
 <a id="r01"></a>
 ### R01 服务没有正常启动
@@ -402,4 +414,6 @@ export https_proxy=http://代理地址:端口 http_proxy=http://代理地址:端
 ./deploy.sh report
 ```
 
-它会生成 `.matos/deploy/report-时间.tar.gz`，里面包括：系统检查结果、服务状态、软件版本、配置（Key 已打码）以及上面各个日志的最后 400 行（密钥已打码）。发出去之前可以先解压看一遍。
+完整诊断包 `.matos/deploy/report-时间.tar.gz` 包含系统检查、服务状态、工具版本、已打码的配置和每份日志的最后 400 行。旁边的同名 `.txt` 摘要只列系统、工具版本、检查编号和识别出的安装错误，不复制配置或日志正文。
+
+附件上传失败时，可将摘要粘贴到 Issue 正文，并补充失败的命令、完整错误码和去除敏感信息的最后几行日志。需要 ZIP 格式并跳过联网检查时，运行 `./deploy.sh report --report-format zip --offline-check`。上传前请自行检查文件内容，删除内网地址、账号、密钥和私人数据。

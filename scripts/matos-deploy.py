@@ -231,12 +231,14 @@ def next_free_port(start, avoid=()):
     return start
 
 
-def command_version(command, args=("--version",)):
-    path = shutil.which(command)
+def command_version(command, args=("--version",), *, env=None):
+    path = shutil.which(command, path=env.get("PATH") if env is not None else None)
     if not path:
         return None, None
     try:
-        out = subprocess.run([path, *args], capture_output=True, text=True, timeout=20)
+        out = subprocess.run([path, *args], capture_output=True, text=True, timeout=20, env=env)
+        if out.returncode:
+            return path, ""
         return path, (out.stdout or out.stderr).strip().splitlines()[0] if (out.stdout or out.stderr).strip() else ""
     except (OSError, subprocess.TimeoutExpired):
         return path, ""
@@ -336,14 +338,31 @@ def toolchain_paths(cfg):
     }
 
 
+def probe_node(bin_dir=None):
+    # npm normally has an /usr/bin/env node shebang. Use the same PATH as setup.
+    env = os.environ.copy()
+    if bin_dir is not None:
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    node = str(bin_dir / "node") if bin_dir is not None else "node"
+    npm = str(bin_dir / "npm") if bin_dir is not None else "npm"
+    path, version = command_version(node, env=env)
+    if not path or not re.match(r"v24\.", version or ""):
+        return False, f"{path} {version}" if path else ""
+    _, npm_version = command_version(npm, env=env)
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][\w.-]+)?", npm_version or ""):
+        return False, f"{path} {version}, " + tr("npm 缺失或无法运行", "npm missing or unusable")
+    return True, f"{path} {version}, npm {npm_version}"
+
+
 def node_status(cfg):
-    private = toolchain_paths(cfg)["node"] / "node"
-    if private.exists():
-        return "private", str(private)
-    path, version = command_version("node")
-    if path and re.match(r"v24\.", version or ""):
-        return "system", f"{path} {version}"
-    return "download", f"{path} {version}" if path else ""
+    private = toolchain_paths(cfg)["node"]
+    ready, private_detail = probe_node(private)
+    if ready:
+        return "private", private_detail
+    ready, system_detail = probe_node()
+    if ready:
+        return "system", system_detail
+    return "download", private_detail or system_detail
 
 
 def bun_status(cfg):
@@ -408,10 +427,10 @@ def run_checks(cfg, network=True):
                          tr("用于编译原生依赖。Ubuntu/Debian: sudo apt install build-essential；RHEL/Rocky/麒麟: sudo yum groupinstall 'Development Tools'；没有 root：conda install -c conda-forge gcc gxx make。",
                             "Needed for native dependencies: apt install build-essential, yum groupinstall 'Development Tools', or conda install -c conda-forge gcc gxx make.")))
     node_mode, node_detail = node_status(cfg)
-    checks.append(result("C07", "Node.js 24", OK if node_mode != "download" else WARN,
+    checks.append(result("C07", "Node.js 24 + npm", OK if node_mode != "download" else WARN,
                          {"private": tr("使用私有 Node ", "private Node ") + node_detail,
                           "system": tr("使用系统 Node ", "system Node ") + node_detail,
-                          "download": tr(f"将自动下载 Node {NODE_VERSION} 到 toolchain_dir（不需要 root）", f"Node {NODE_VERSION} will be downloaded to toolchain_dir (no root needed)") +
+                          "download": tr(f"将自动下载 Node {NODE_VERSION}（含 npm）到 toolchain_dir（不需要 root）", f"Node {NODE_VERSION} with npm will be downloaded to toolchain_dir (no root needed)") +
                           (tr("；当前 ", "; found ") + node_detail if node_detail else "")}[node_mode]))
     bun_mode, bun_detail = bun_status(cfg)
     checks.append(result("C08", f"Bun {BUN_VERSION}", OK if bun_mode != "download" else WARN,
@@ -579,6 +598,38 @@ def verify_sha256(path, digest):
         raise DeployError("I02", tr(f"{path.name} 校验值不符，文件可能损坏或被篡改", f"{path.name} failed its checksum"))
 
 
+def unpack_node(archive, stage, name):
+    """Extract only the Node distribution into a new, empty staging directory."""
+    # Some Ubuntu tarfile backports resolve npm's ../lib link relative to
+    # the extraction root. Materialize links last, relative to their own bin/.
+    root = stage / name
+    links, members = [], []
+    try:
+        with tarfile.open(archive) as tar:
+            for member in tar.getmembers():
+                path = Path(member.name)
+                if not path.parts or path.parts[0] != name or ".." in path.parts:
+                    raise ValueError("invalid archive path")
+                if member.issym():
+                    if path.parent != Path(name) / "bin" or path.name not in {"npm", "npx", "corepack"}:
+                        raise ValueError("unexpected Node link")
+                    links.append((stage / path, member.linkname))
+                elif member.isdir() or member.isreg():
+                    members.append(member)
+                else:
+                    raise ValueError("unexpected Node archive entry")
+            kwargs = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+            tar.extractall(stage, members=members, **kwargs)
+        for link, target in links:
+            resolved = (link.parent / target).resolve()
+            if (Path(target).is_absolute() or not resolved.is_relative_to(root / "lib" / "node_modules")
+                    or not resolved.is_file() or link.exists() or link.is_symlink()):
+                raise ValueError("invalid Node command link")
+            link.symlink_to(target)
+    except (tarfile.TarError, EOFError, ValueError) as error:
+        raise DeployError("I02", tr("Node 安装包格式或链接校验失败", "Invalid Node archive or link")) from error
+
+
 def ensure_node(cfg):
     mode, _ = node_status(cfg)
     if mode != "download":
@@ -593,13 +644,26 @@ def ensure_node(cfg):
         download(f"{base}/{archive.name}", archive)
     verify_sha256(archive, digest)
     target = expand(cfg["toolchain_dir"])
-    with tarfile.open(archive) as tar:
-        for member in tar.getmembers():
-            if member.name.startswith("/") or ".." in Path(member.name).parts:
-                raise DeployError("I02", tr("Node 压缩包含有不安全的路径", "unsafe path in the Node archive"))
-        # The data filter (Python 3.12+, security backports) also rejects
-        # links that leave the target.
-        tar.extractall(target, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+    # Never overlay a partial extraction on top of a shared toolchain. A broken
+    # npm link or executable must not be mistaken for a completed install.
+    with tempfile.TemporaryDirectory(dir=target) as tmp:
+        stage = Path(tmp)
+        unpack_node(archive, stage, name)
+        ready, detail = probe_node(stage / name / "bin")
+        if not ready:
+            raise DeployError("I07", tr("下载的 Node.js 24 或 npm 无法运行", "Downloaded Node.js 24 or npm is unusable") +
+                              (f" ({detail})" if detail else ""))
+        destination = target / name
+        previous = None
+        if destination.exists() or destination.is_symlink():
+            previous = target / (name + ".incomplete-" + stage.name)
+            destination.rename(previous)
+        try:
+            (stage / name).rename(destination)
+        except OSError:
+            if previous is not None:
+                previous.rename(destination)
+            raise
     print(tr(f"  Node 已安装到 {target / name}", f"  Node installed in {target / name}"))
 
 
@@ -628,7 +692,11 @@ def ensure_bun(cfg):
 def runtime_env(cfg):
     env = os.environ.copy()
     paths = toolchain_paths(cfg)
-    prefix = [str(paths[name]) for name in ("node", "bun") if (paths[name] / name).exists()]
+    prefix = []
+    if (paths["node"] / "node").exists() and node_status(cfg)[0] == "private":
+        prefix.append(str(paths["node"]))
+    if (paths["bun"] / "bun").exists():
+        prefix.append(str(paths["bun"]))
     env["PATH"] = os.pathsep.join(prefix + [env.get("PATH", "/usr/bin:/bin")])
     return env
 
@@ -643,6 +711,7 @@ class DeployError(Exception):
 
 
 SETUP_PATTERNS = [
+    ("I07", r"MATOS_NPM_UNAVAILABLE|No such file or directory: ['\"]?npm['\"]?(?:\s|$)|\bnpm: (?:command )?not found"),
     ("I05", r"ENOSPC|No space left on device"),
     ("C03", r"GLIBC_[0-9.]+'? not found|version `GLIBC"),
     ("C11", r"JavaScript heap out of memory|\bKilled\b"),
@@ -965,6 +1034,8 @@ def configure_autostart(cfg):
 # ---------------------------------------------------------------- report
 
 def redact(text, cfg=None):
+    text = re.sub(r"(?i)(\b(?:Bearer|Basic)\s+)[^\s\"']+", r"\1***", text)
+    text = re.sub(r"(?i)(https?://)[^\s/@]+@", r"\1***@", text)
     text = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***", text)
     text = re.sub(r"(?i)(api[_-]?key|token|secret|password)(\s*[=:]\s*)\S+", r"\1\2***", text)
     if cfg and cfg.get("deepseek_api_key"):
@@ -972,29 +1043,72 @@ def redact(text, cfg=None):
     return text
 
 
-def make_report(cfg, config_path):
+def report_summary(versions, checks, setup_log):
+    # Keep the pasteable summary independent of account names, configured
+    # URLs, paths and arbitrary log content. The full log stays in the archive.
+    lines = ["MatOS deployment", f"{versions['os']} ({versions['machine']})",
+             f"Python {platform.python_version()}"]
+    for name in ("node", "npm", "bun", "git"):
+        version = re.search(r"\d+\.\d+(?:\.\d+)?", versions.get(name) or "")
+        lines.append(f"{name}: {version.group() if version else 'unavailable'}")
+    lines.append("Checks: " + ", ".join(c["code"] + "=" + c["status"] for c in checks))
+    if setup_log:
+        code = diagnose_setup_log(setup_log)
+        if code != "I06":
+            lines.append("Latest setup log matched: " + code)
+        if code == "I07":
+            lines.append("npm unavailable during runtime setup")
+    return "\n".join(lines) + "\n"
+
+
+def make_report(cfg, config_path, *, archive_format="tar.gz", network=True):
+    if archive_format not in ("tar.gz", "zip"):
+        raise ValueError("Unsupported diagnostics format")
     DEPLOY_DIR.mkdir(parents=True, exist_ok=True)
-    report = DEPLOY_DIR / time.strftime("report-%Y%m%d-%H%M%S.tar.gz")
-    with tempfile.TemporaryDirectory() as tmp:
+    stamp = time.strftime("report-%Y%m%d-%H%M%S")
+    report = DEPLOY_DIR / (stamp + "." + archive_format)
+    with tempfile.TemporaryDirectory(dir=DEPLOY_DIR) as tmp:
         folder = Path(tmp) / "matos-report"
         folder.mkdir()
-        checks = run_checks(cfg)
-        (folder / "checks.json").write_text(json.dumps(checks, ensure_ascii=False, indent=2))
-        (folder / "service-status.json").write_text(json.dumps(service_status(cfg), indent=2))
+        checks = run_checks(cfg, network=network)
+        env = runtime_env(cfg)
         versions = {
             "os": os_release(), "kernel": platform.release(), "machine": platform.machine(),
-            "python": sys.version, "node": command_version("node")[1], "bun": command_version("bun")[1],
+            "python": sys.version, "node": command_version("node", env=env)[1],
+            "npm": command_version("npm", env=env)[1], "bun": command_version("bun", env=env)[1],
             "git": command_version("git")[1], "source": (ROOT / "build-info.json").read_text() if (ROOT / "build-info.json").exists() else "",
         }
-        (folder / "versions.json").write_text(json.dumps(versions, indent=2))
+        def masked(value):
+            if isinstance(value, dict):
+                return {k: masked(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [masked(v) for v in value]
+            return redact(value, cfg) if isinstance(value, str) else value
+
+        for name, value in [("checks", checks), ("service-status", service_status(cfg)), ("versions", versions)]:
+            (folder / (name + ".json")).write_text(json.dumps(masked(value), ensure_ascii=False, indent=2))
         if config_path.exists():
             (folder / "matos-deploy.conf").write_text(redact(re.sub(r"(?m)^(deepseek_api_key\s*=\s*)\S+", r"\1***", config_path.read_text()), cfg))
+        setup_log = ""
         for path in log_files(cfg):
-            lines = tail_lines(path, 400)
-            (folder / (path.parent.name + "-" + path.name)).write_text(redact("\n".join(lines), cfg))
-        with tarfile.open(report, "w:gz") as tar:
-            tar.add(folder, arcname="matos-report")
-    report.chmod(0o600)
+            contents = "\n".join(tail_lines(path, 400))
+            if path.name.startswith("setup-"):
+                setup_log = contents
+            (folder / (path.parent.name + "-" + path.name)).write_text(redact(contents, cfg))
+        summary = folder / "summary.txt"
+        summary.write_text(redact(report_summary(versions, checks, setup_log), cfg))
+        draft = Path(tmp) / report.name
+        if archive_format == "zip":
+            with zipfile.ZipFile(draft, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for path in sorted(folder.iterdir()):
+                    archive.write(path, "matos-report/" + path.name)
+        else:
+            with tarfile.open(draft, "w:gz") as archive:
+                archive.add(folder, arcname="matos-report")
+        draft.chmod(0o600)
+        summary.chmod(0o600)
+        os.replace(draft, report)
+        os.replace(summary, DEPLOY_DIR / (stamp + ".txt"))
     return report
 
 
@@ -1014,6 +1128,8 @@ def explain_failure(error, cfg):
         "I05": tr("磁盘已满：清理空间后重试。", "Disk full: free space and retry."),
         "C03": tr("系统的 glibc 太旧，Node 24 无法运行，需要更新的 Linux 发行版。", "glibc is too old for Node 24; use a newer distribution."),
         "C11": tr("内存不足，构建被系统终止：关闭其他程序或换内存更大的机器。", "Out of memory during the build."),
+        "I07": tr("Node.js 24 或 npm 无法运行。请运行 ./deploy.sh check 查看 C07，再运行 ./deploy.sh --reinstall 修复私有工具链。",
+                  "Node.js 24 or npm cannot run. Check C07 with ./deploy.sh check, then run ./deploy.sh --reinstall to repair the private toolchain."),
         "I06": tr("未识别的安装错误：看上面的日志，或运行 ./deploy.sh report 打包诊断信息发给协助的人。", "Unrecognized install error: read the log above or run ./deploy.sh report."),
         "R02": tr("新版本的资产包和你已有的资产不兼容，或数据目录正被使用；原来的绑定没有改动。看上面的报错，必要时联系维护者。", "The new asset package is incompatible with your assets, or the data directory is busy; nothing was switched."),
         "R01": tr("服务没有正常启动：看下面的服务日志；常见原因是端口被占用或上次安装不完整（可加 --reinstall）。", "The service did not become healthy; see the service logs below."),
@@ -1115,6 +1231,8 @@ def main(argv=None):
     parser.add_argument("--offline-check", action="store_true", help="check without network probes")
     parser.add_argument("--lang", choices=["zh", "en"], default=os.environ.get("MATOS_DEPLOY_LANG", "zh"))
     parser.add_argument("--lines", type=int, default=60, help="log lines for the logs command")
+    parser.add_argument("--report-format", choices=["tar.gz", "zip"], default="tar.gz",
+                        help="diagnostic archive format for the report command")
     args = parser.parse_args(argv)
     LANG = args.lang
     config_path = args.config.resolve()
@@ -1187,9 +1305,10 @@ def main(argv=None):
             print(tr(f"  数据目录   {expand(cfg['state_dir'])}（项目和对话都在里面，确认不要了再删）", f"  data        {expand(cfg['state_dir'])} (your projects; delete only if unwanted)"))
             return 0
         if args.command == "report":
-            report = make_report(cfg, config_path)
-            print(tr(f"诊断包：{report}\n里面的密钥已打码；发给别人之前可以先解压看一遍。",
-                     f"Diagnostics: {report}\nKeys are redacted; review it before sharing."))
+            report = make_report(cfg, config_path, archive_format=args.report_format, network=not args.offline_check)
+            summary = report.with_name(report.name.split(".", 1)[0] + ".txt")
+            print(tr(f"诊断包：{report}\n上传失败时，请粘贴这份摘要：{summary}\n分享前请检查文件内容。",
+                     f"Diagnostics: {report}\nIf upload fails, paste the summary from {summary}\nReview before sharing."))
             return 0
     except DeployError as error:
         explain_failure(error, cfg)

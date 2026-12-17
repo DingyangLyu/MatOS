@@ -157,7 +157,10 @@ def ensure(args):
                 raise ValueError('Offline update needs the pinned runtime dependencies supplied in advance')
             env = dict(os.environ)
             env['PATH'] = str(args.node.resolve().parent)+os.pathsep+env.get('PATH', '')
-            subprocess.run(['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund'],
+            npm = shutil.which('npm', path=env['PATH'])
+            if not npm:
+                raise ValueError('MATOS_NPM_UNAVAILABLE: npm is required for npm ci. Run ./deploy.sh --reinstall.')
+            subprocess.run([npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'],
                            cwd=runtime_source, env=env, check=True, stdout=sys.stderr)
         template = args.profile_template
         if template is None and same_host and reusable_template(current/'profiles', source, module):

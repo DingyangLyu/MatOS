@@ -4,6 +4,7 @@ import hashlib
 import http.server
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import socket
@@ -12,6 +13,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import zipfile
 
 spec = importlib.util.spec_from_file_location("deploy", Path(__file__).with_name("matos-deploy.py"))
@@ -89,6 +91,9 @@ class Diagnosis(unittest.TestCase):
             "ENOSPC: no space left on device, write": "I05",
             "/lib64/libc.so.6: version `GLIBC_2.28' not found": "C03",
             "FATAL ERROR: JavaScript heap out of memory": "C11",
+            "DSH runtime update: [Errno 2] No such file or directory: 'npm'": "I07",
+            "DSH runtime update: MATOS_NPM_UNAVAILABLE: npm not found": "I07",
+            "pnpm: command not found": "I06",
             "something unexpected": "I06",
         }
         for text, code in cases.items():
@@ -181,10 +186,11 @@ class Toolchain(Base):
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         # Pretend no matching Node/Bun is installed so the private copies are used.
-        original = deploy.command_version
-        deploy.command_version = lambda *args, **kwargs: (None, None)
-        self.addCleanup(setattr, deploy, "command_version", original)
-        os.environ["no_proxy"] = "127.0.0.1"
+        self.bin = self.tmp / "commands"
+        self.bin.mkdir()
+        env = mock.patch.dict(os.environ, PATH=str(self.bin), no_proxy="127.0.0.1")
+        env.start()
+        self.addCleanup(env.stop)
 
     def publish(self, folder, name, data):
         directory = self.www / folder
@@ -211,21 +217,113 @@ class Toolchain(Base):
         name = f"node-v{deploy.NODE_VERSION}-linux-{arch}"
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:xz") as tar:
-            data = b"#!/bin/sh\necho v24\n"
-            info = tarfile.TarInfo(f"{name}/bin/node")
-            info.size, info.mode = len(data), 0o755
-            tar.addfile(info, io.BytesIO(data))
+            # The official Node tarball lists the npm symlink before its target.
+            info = tarfile.TarInfo(f"{name}/bin/npm")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "../lib/node_modules/npm/bin/npm-cli.js"
+            tar.addfile(info)
+            for command, version in [("bin/node", "v24.18.0"), ("lib/node_modules/npm/bin/npm-cli.js", "11.16.0")]:
+                data = f"#!/bin/sh\necho {version}\n".encode()
+                info = tarfile.TarInfo(f"{name}/{command}")
+                info.size, info.mode = len(data), 0o755
+                tar.addfile(info, io.BytesIO(data))
         folder = f"v{deploy.NODE_VERSION}"
         self.publish(folder, f"{name}.tar.xz", buffer.getvalue())
         cfg = config(self.tmp, node_mirror=self.base)
         deploy.ensure_node(cfg)
-        self.assertTrue((deploy.toolchain_paths(cfg)["node"] / "node").exists())
+        private = deploy.toolchain_paths(cfg)["node"]
+        self.assertTrue((private / "npm").is_symlink())
+        self.assertEqual(deploy.node_status(cfg)[0], "private")
+        (private / "npm").unlink()
+        self.assertEqual(deploy.node_status(cfg)[0], "download")
+        deploy.ensure_node(cfg)
+        self.assertEqual(deploy.command_version("npm", env=deploy.runtime_env(cfg))[1], "11.16.0")
 
         corrupted = config(self.tmp / "other", node_mirror=self.base)
         (self.www / folder / f"{name}.tar.xz").write_bytes(b"tampered")
         with self.assertRaises(deploy.DeployError) as raised:
             deploy.ensure_node(corrupted)
         self.assertEqual(raised.exception.code, "I02")
+
+
+    def test_detects_missing_or_broken_npm_and_ignores_incomplete_private_node(self):
+        cfg = config(self.tmp)
+        node, npm = self.bin / "node", self.bin / "npm"
+        node.write_text("#!/bin/sh\necho v24.18.0\n")
+        node.chmod(0o755)
+        mode, detail = deploy.node_status(cfg)
+        self.assertEqual(mode, "download")
+        self.assertIn("npm", detail)
+        npm.write_text("#!/bin/sh\necho 11.1.0\nexit 1\n")
+        npm.chmod(0o755)
+        self.assertEqual(deploy.node_status(cfg)[0], "download")
+        npm.write_text("#!/bin/sh\necho 11.1.0\n")
+        partial = deploy.toolchain_paths(cfg)["node"]
+        partial.mkdir(parents=True)
+        (partial / "node").symlink_to(node)
+        self.assertEqual(deploy.node_status(cfg)[0], "system")
+        self.assertEqual(deploy.command_version("node", env=deploy.runtime_env(cfg))[0], str(node))
+
+    def test_bad_link_is_rejected_and_incomplete_download_never_replaces_old_files(self):
+        name = f"node-v{deploy.NODE_VERSION}-linux-{deploy.machine_arch() or 'x64'}"
+        bad = self.tmp / "unsafe.tar"
+        with tarfile.open(bad, "w") as tar:
+            link = tarfile.TarInfo(f"{name}/bin/npm")
+            link.type, link.linkname = tarfile.SYMTYPE, "../../../outside"
+            tar.addfile(link)
+        stage = self.tmp / "staging"
+        stage.mkdir()
+        with self.assertRaises(deploy.DeployError) as error:
+            deploy.unpack_node(bad, stage, name)
+        self.assertEqual(error.exception.code, "I02")
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w:xz") as tar:
+            data = b"#!/bin/sh\necho v24.18.0\n"
+            info = tarfile.TarInfo(f"{name}/bin/node")
+            info.size, info.mode = len(data), 0o755
+            tar.addfile(info, io.BytesIO(data))
+        self.publish(f"v{deploy.NODE_VERSION}", name + ".tar.xz", archive.getvalue())
+        cfg = config(self.tmp, node_mirror=self.base)
+        private = deploy.toolchain_paths(cfg)["node"]
+        private.mkdir(parents=True)
+        (private / "node").write_text("previous partial installation")
+        with self.assertRaises(deploy.DeployError) as error:
+            deploy.ensure_node(cfg)
+        self.assertEqual(error.exception.code, "I07")
+        self.assertEqual((private / "node").read_text(), "previous partial installation")
+
+
+class Report(Base):
+    def test_pasteable_summary_and_archives(self):
+        cfg = config(self.tmp, deepseek_api_key="test-report-secret")
+        conf = self.tmp / "config"
+        conf.write_text("deepseek_api_key = test-report-secret\n")
+        log = self.tmp / "setup-1.log"
+        log.write_text("Authorization: Bearer lab-private-token\nhttps://alice:pw@proxy.invalid\n"
+                       "DSH runtime update: [Errno 2] No such file or directory: 'npm'\n")
+        checks = [{"code": "C07", "status": "warn", "detail": "test-report-secret token=private-token"}]
+        with mock.patch.object(deploy, "DEPLOY_DIR", self.tmp), \
+                mock.patch.object(deploy, "run_checks", return_value=checks) as probe:
+            for kind in ("zip", "tar.gz"):
+                path = deploy.make_report(cfg, conf, archive_format=kind, network=False)
+                probe.assert_called_with(cfg, network=False)
+                if kind == "zip":
+                    with zipfile.ZipFile(path) as z:
+                        files = {key: z.read(key) for key in z.namelist()}
+                else:
+                    with tarfile.open(path) as tar:
+                        files = {entry.name: tar.extractfile(entry).read() for entry in tar if entry.isfile()}
+                summary = path.with_name(path.name.split(".", 1)[0]+".txt")
+                for file in (path, summary):
+                    self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
+                self.assertEqual(summary.read_bytes(), files["matos-report/summary.txt"])
+                self.assertNotIn("private-token", json.loads(files["matos-report/checks.json"])[0]["detail"])
+                self.assertIn("I07", summary.read_text())
+                self.assertIn("C07=warn", summary.read_text())
+                self.assertIn("npm", json.loads(files["matos-report/versions.json"]))
+                self.assertNotIn("proxy.invalid", summary.read_text())
+                for token in (b"test-report-secret", b"lab-private-token", b"alice:pw"):
+                    self.assertNotIn(token, b"".join(files.values()))
 
 
 if __name__ == "__main__":
