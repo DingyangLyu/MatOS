@@ -15,7 +15,10 @@ import { visibleProjectDirectory } from "../utils/projectWorkspace";
 import projectCardStyles from "./ProjectPreviewCard.module.css";
 import { ProjectCardContents } from "./ProjectCardContents";
 
-type SubTab = "recent" | "yours";
+import { matOSInviteFromInput } from "./project-invite-import";
+import { useMatOSGatewayInfo } from "../matos-gateway";
+
+type SubTab = "recent" | "yours" | "shared";
 type ViewMode = "grid" | "kanban";
 
 type DesignListItem = { type: "project"; project: Project; updatedAt: number; createdAt: number };
@@ -74,6 +77,40 @@ export function DesignsTab({
 	const confirmTitleId = useId();
 	const { locale, t } = useI18n();
 	const zh = locale.toLowerCase().startsWith("zh");
+	const gateway = useMatOSGatewayInfo();
+	const inviteImportTitleId = useId();
+	const sharedWithMeLabel = sharedWithMeProjectLabel(locale, !!gateway);
+	const inviteImportCopy = zh
+		? {
+				title: "导入共享项目或资产",
+				hint: "粘贴发送方提供的完整邀请链接。下一步会明确显示它是整个项目共享，还是仅挂载资产，再由你确认导入。",
+				label: "项目或资产邀请链接",
+				placeholder: "https://…/invite/… 或 /asset-invite/…",
+				invalid: "请输入有效的 MatOS 项目或资产邀请链接。",
+				cancel: "取消",
+				submit: "查看并导入",
+				loading: "正在打开…",
+				button: "导入共享内容",
+				emptyTitle: "还没有共享给你的项目",
+				emptyHint: "收到邀请链接后，可在这里粘贴并导入。",
+			}
+		: {
+				title: "Import shared project or assets",
+				hint: "Paste the full invite link. The confirmation page clearly identifies whether it shares the entire project or only grants asset access.",
+				label: "Project or asset invite link",
+				placeholder: "https://…/invite/… or /asset-invite/…",
+				invalid: "Enter a valid MatOS project or asset invite link.",
+				cancel: "Cancel",
+				submit: "Review and import",
+				loading: "Opening…",
+				button: "Import shared content",
+				emptyTitle: "No projects have been shared with you",
+				emptyHint: "When you receive an invite link, paste it here to import the project.",
+			};
+	const [inviteImportOpen, setInviteImportOpen] = useState(false);
+	const [inviteImportInput, setInviteImportInput] = useState("");
+	const [inviteImportError, setInviteImportError] = useState<string | null>(null);
+	const [inviteImporting, setInviteImporting] = useState(false);
 	const [filter, setFilter] = useState("");
 	const [sub, setSub] = useState<SubTab>("recent");
 	const [coverByProject, setCoverByProject] = useState<
@@ -273,7 +310,9 @@ export function DesignsTab({
 			list = [...list].sort((a, b) => b.updatedAt - a.updatedAt);
 		}
 
+		if (sub === "shared") list = list.filter(item => isSharedWithMeProject(item.project));
 		if (sub === "yours") {
+			if (gateway) list = list.filter(item => !isSharedWithMeProject(item.project));
 			list = list.sort((a, b) => b.createdAt - a.createdAt);
 		}
 
@@ -283,7 +322,7 @@ export function DesignsTab({
 			return nativeMatOSChat && [item.project.metadata?.goal, item.project.overview?.latestConversationTitle, visibleProjectDirectory(item.project)]
 				.some(value => value?.toLowerCase().includes(q));
 		});
-	}, [projects, filter, sub, nativeMatOSChat]);
+	}, [gateway, projects, filter, sub, nativeMatOSChat]);
 
 	const filteredProjects = useMemo(
 		() =>
@@ -377,6 +416,29 @@ export function DesignsTab({
 			},
 		});
 	};
+	const openInviteImport = () => {
+		setInviteImportInput("");
+		setInviteImportError(null);
+		setInviteImporting(false);
+		setInviteImportOpen(true);
+	};
+	const closeInviteImport = () => {
+		if (inviteImporting) return;
+		setInviteImportOpen(false);
+		setInviteImportInput("");
+		setInviteImportError(null);
+	};
+	const submitInviteImport = () => {
+		const invite = matOSInviteFromInput(inviteImportInput);
+		if (!invite) {
+			setInviteImportError(inviteImportCopy.invalid);
+			return;
+		}
+		setInviteImportError(null);
+		setInviteImporting(true);
+		window.location.assign(invite.path);
+	};
+
 	return (
 		<div
 			className={`tab-panel${view === "kanban" ? " design-kanban-view" : ""}`}
@@ -406,6 +468,16 @@ export function DesignsTab({
 						>
 							{t(nativeMatOSChat ? "projectCard.mine" : "designs.subYours")}
 						</button>
+						{gateway ? (
+						<button
+							aria-pressed={sub === "shared"}
+							className={sub === "shared" ? "active" : ""}
+							data-testid="designs-filter-shared"
+							onClick={() => setSub("shared")}
+						>
+							{sharedWithMeLabel}
+						</button>
+						) : null}
 
 					</div>
 				</div>
@@ -424,6 +496,17 @@ export function DesignsTab({
 						</button>
 					) : null}
 
+					{gateway ? (
+					<button
+						type="button"
+						className="designs-import-project-button"
+						data-testid="designs-import-shared-project"
+						onClick={openInviteImport}
+					>
+						<Icon name="link" size={13} />
+						<span>{inviteImportCopy.button}</span>
+					</button>
+					) : null}
 					<div className="toolbar-search">
 						<span className="search-icon" aria-hidden>
 							<Icon name="search" size={13} />
@@ -829,6 +912,55 @@ export function DesignsTab({
 					})}
 				</div>
 			)}
+			{inviteImportOpen ? (
+				<Dialog
+					as="form"
+					className="modal-rename designs-invite-import-dialog"
+					onClose={closeInviteImport}
+					closeOnEscape={!inviteImporting}
+					ariaLabelledBy={inviteImportTitleId}
+					onSubmit={(event) => {
+						event.preventDefault();
+						submitInviteImport();
+					}}
+				>
+					<DialogTitle id={inviteImportTitleId}>{inviteImportCopy.title}</DialogTitle>
+					<DialogDescription className="designs-invite-import-hint">
+						{inviteImportCopy.hint}
+					</DialogDescription>
+					<label>
+						{inviteImportCopy.label}
+						<input
+							type="text"
+							value={inviteImportInput}
+							placeholder={inviteImportCopy.placeholder}
+							autoFocus
+							disabled={inviteImporting}
+							onChange={(event) => {
+								setInviteImportInput(event.target.value);
+								if (inviteImportError) setInviteImportError(null);
+							}}
+						/>
+					</label>
+					{inviteImportError ? (
+						<p className="designs-invite-import-error" role="alert">
+							{inviteImportError}
+						</p>
+					) : null}
+					<DialogFooter className="row">
+						<button type="button" onClick={closeInviteImport} disabled={inviteImporting}>
+							{inviteImportCopy.cancel}
+						</button>
+						<button
+							type="submit"
+							className="primary"
+							disabled={!inviteImportInput.trim() || inviteImporting}
+						>
+							{inviteImporting ? inviteImportCopy.loading : inviteImportCopy.submit}
+						</button>
+					</DialogFooter>
+				</Dialog>
+			) : null}
 			{renameTarget ? (
 				<Dialog
 					as="form"
@@ -944,16 +1076,21 @@ export function isSharedWithMeProject(project: Pick<Project, "metadata">): boole
 	return project.metadata?.projectLocationId === "shared-workspaces";
 }
 
-export function sharedWithMeProjectLabel(locale: string): string {
+export function sharedWithMeProjectLabel(locale: string, team = false): string {
+	if (team) {
+		if (locale.toLowerCase() === "zh-tw") return "分享給我";
+		return locale.toLowerCase().startsWith("zh") ? "共享给我" : "Shared with me";
+	}
 	if (locale.toLowerCase() === "zh-tw") return "匯入專案";
 	return locale.toLowerCase().startsWith("zh") ? "导入项目" : "Imported project";
 }
 
 export function SharedWithMeProjectTag() {
 	const { locale } = useI18n();
+	const gateway = useMatOSGatewayInfo();
 	return (
 		<span className="design-card-tag tag-shared-with-me" data-testid="project-shared-with-me-tag">
-			{sharedWithMeProjectLabel(locale)}
+			{sharedWithMeProjectLabel(locale, !!gateway)}
 		</span>
 	);
 }

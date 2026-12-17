@@ -165,7 +165,9 @@ All three systems use **DeepSeek-V4-Pro** as the base model, so the comparison i
 
 ## What's in This Edition
 
-This repository is the open, single-user MatOS edition. It ships two asset profiles:
+Run `./deploy.sh` for a personal installation. For a shared server, use `./deploy.sh --multi-user` to start [team mode](docs/team.md) with separate per-user containers, the same OpenDesign workspace, and the same DSH runtime. The team gateway requires Node.js 24 and Docker.
+
+Two asset profiles are available.
 
 | | Workspace profile (default) | Benchmark profile |
 |---|:---:|:---:|

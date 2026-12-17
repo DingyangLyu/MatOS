@@ -14,6 +14,7 @@ import { Button } from '@open-design/components';
 import type { MatOSUserStats as UserStats } from '@open-design/contracts';
 import { usageRange, cacheHitShare, isUsageProfile } from './user-profile-usage';
 import styles from './user-profile-usage.module.css';
+import { useMatOSGatewayInfo } from '../matos-gateway';
 import { Icon, type IconName } from './Icon';
 
 // Muted, warm-leaning hues that sit comfortably next to the terracotta
@@ -96,6 +97,7 @@ function buildHeatmap(daily: Record<string, number>, range: { from: string; to: 
 
 export function UserProfileView() {
   const t = useT();
+  const gateway = useMatOSGatewayInfo();
   const [stats, setStats] = useState<UserStats | null | undefined>(undefined);
   const { locale } = useI18n();
   const [refresh, setRefresh] = useState(0);
@@ -135,8 +137,8 @@ export function UserProfileView() {
     return () => { window.clearTimeout(timer); document.removeEventListener('visibilitychange', updateWhenVisible); };
   }, [stats]);
 
-  const displayName = t('profile.localUser');
-  const handle = 'local';
+  const displayName = gateway?.username ?? t('profile.localUser');
+  const handle = gateway?.scopeRef ?? 'local';
   const initials = displayName.slice(0, 2).toUpperCase();
   const heatmap = useMemo(() => buildHeatmap(stats?.daily ?? {}, range), [stats, range]);
   const avatarSeed = seedColor(handle);
@@ -156,7 +158,14 @@ export function UserProfileView() {
             <h1 id="profile-title" className="user-profile__name">{displayName}</h1>
             <p className="user-profile__handle">
               @{handle.replace(/^user:/, '')}
-              <span className="user-profile__badge">MatOS</span>
+              {gateway?.isAdmin ? (
+                <span className="user-profile__badge user-profile__badge--admin">
+                  <Icon name="shield" size={11} />
+                  admin
+                </span>
+              ) : (
+                <span className="user-profile__badge">MatOS</span>
+              )}
             </p>
           </div>
           {stats ? (

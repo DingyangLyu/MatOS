@@ -38,7 +38,12 @@ export function builtInProjectLocation(projectsDir: string): ProjectLocation {
 }
 
 export function allProjectLocations(projectsDir: string, external: ProjectLocationPrefs[] | undefined): ProjectLocation[] {
-  return [builtInProjectLocation(projectsDir), ...(external ?? []).filter(location => location.id !== SHARED_WORKSPACES_PROJECT_LOCATION_ID)];
+  const locations = [builtInProjectLocation(projectsDir), ...(external ?? []).filter(location => location.id !== SHARED_WORKSPACES_PROJECT_LOCATION_ID)];
+  if (process.env.MATOS_TEAM_WORKSPACE === '1') {
+    // Only volumes selected by the gateway are present in this read-only parent.
+    locations.push({ id: SHARED_WORKSPACES_PROJECT_LOCATION_ID, name: 'Team projects', path: '/srv/projects' });
+  }
+  return locations;
 }
 
 /**
@@ -202,6 +207,8 @@ export async function scanProjectLocation(location: ProjectLocation): Promise<Ar
       continue;
     }
     const manifest = await readProjectManifest(dir);
+    if (location.id === SHARED_WORKSPACES_PROJECT_LOCATION_ID &&
+        process.env.MATOS_TEAM_WORKSPACE === '1' && manifest?.id !== entry.name) continue;
     if (manifest) found.push({ dir, manifest });
   }
   return found;

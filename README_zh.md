@@ -165,7 +165,9 @@ MatOS 在三个层面接受评测：[ResearchClawBench](https://arxiv.org/abs/26
 
 ## 本版本包含什么
 
-本仓库是 MatOS 的开源单用户版本，随附两套资产档：
+默认执行 `./deploy.sh` 安装单用户版。实验室或企业共用服务器时，执行 `./deploy.sh --multi-user` 启用[团队模式](docs/team.md)，每人使用独立容器，登录后仍进入 OpenDesign。两种模式使用同一套 DSH 运行时。
+
+本仓库随附两套资产档。
 
 | | workspace 档（默认） | benchmark 档 |
 |---|:---:|:---:|

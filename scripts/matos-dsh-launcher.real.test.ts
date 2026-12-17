@@ -15,6 +15,13 @@ test.skipIf(!runtime || !node)('preinstalled DSH starts offline without npx', as
     const bin = join(root, 'bin')
     await mkdir(bin)
     await symlink(node!, join(bin, 'node'))
+    // The bundled launcher needs /usr/bin/env bash and dirname even for
+    // --version. Keep npm, npx and the rest of the caller's PATH invisible.
+    for (const command of ['bash', 'dirname']) {
+      const executable = Bun.which(command)
+      if (!executable) throw new Error('Missing launcher prerequisite: ' + command)
+      await symlink(executable, join(bin, command))
+    }
     const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((accept, reject) => {
       const child = spawn('/bin/bash', [launcher, '--version'], {
         env: { PATH: bin, MATOS_DSH_EXEC_BIN: runtime!, MATOS_NPX_BIN: join(root, 'no-npx'),

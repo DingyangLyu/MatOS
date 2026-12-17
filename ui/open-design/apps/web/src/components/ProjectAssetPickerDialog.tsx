@@ -122,6 +122,7 @@ export function ProjectAssetPickerDialog({
   versionPolicy = 'follow-accepted',
   saving,
   onSave,
+  onSaveAndShare,
   onClose,
 }: {
   projectId: string;
@@ -129,6 +130,7 @@ export function ProjectAssetPickerDialog({
   versionPolicy?: 'follow-accepted' | 'pinned';
   saving: boolean;
   onSave: (refs: string[]) => void;
+  onSaveAndShare?: (refs: string[]) => void;
   onClose: () => void;
 }) {
   const { locale, t } = useI18n();
@@ -137,11 +139,11 @@ export function ProjectAssetPickerDialog({
     ? {
         title: '选择项目资产',
         hint: '从公共、个人和项目资产中选择。每次运行会加载当前可访问且已验收的版本，无需升级后重新勾选。',
-        boundaryHint: '公共资产只读；我的资产私有可编辑；导入的资产是个人副本，可继续修改和自进化。',
+        boundaryHint: onSaveAndShare ? '公共资产只读；我的资产私有可编辑；团队授权的资产以只读方式挂载。' : '公共资产只读；我的资产私有可编辑；导入的资产是个人副本，可继续修改和自进化。',
         all: '全部',
         public: '公共资产',
         mine: '我的私有',
-        shared: '导入',
+        shared: onSaveAndShare ? '共享给我' : '导入',
         evolved: '已自进化',
         project: '项目资产',
         sharedCopy: '共享副本',
@@ -163,16 +165,17 @@ export function ProjectAssetPickerDialog({
         noDependencies: '没有声明依赖',
         selectionLimit: `每个项目最多选择 ${MAX_PROJECT_ASSET_REFS} 个根资产。批量选择已停在上限。`,
         save: '保存并使用',
+        saveAndShare: '保存并共享所选资产',
         noMatch: '没有符合条件的可用资产。',
       }
     : {
         title: 'Choose project assets',
         hint: 'Select public, personal, and project assets. Each run loads the currently accessible, accepted version without reselecting after upgrades.',
-        boundaryHint: 'Public assets are read-only. Your assets are private and editable. Assets imported into this workspace are personal copies that you can modify and evolve.',
+        boundaryHint: onSaveAndShare ? 'Public assets are read-only. Your assets are private and editable. Team assets are mounted read-only.' : 'Public assets are read-only. Your assets are private and editable. Assets imported into this workspace are personal copies that you can modify and evolve.',
         all: 'All',
         public: 'Public assets',
         mine: 'My assets',
-        shared: 'Imported assets',
+        shared: onSaveAndShare ? 'Shared with me' : 'Imported assets',
         evolved: 'Self-evolved',
         project: 'Project',
         sharedCopy: 'Shared copy',
@@ -194,6 +197,7 @@ export function ProjectAssetPickerDialog({
         noDependencies: 'No declared dependencies',
         selectionLimit: `A project can select up to ${MAX_PROJECT_ASSET_REFS} root assets. Batch selection stopped at the limit.`,
         save: 'Save and use',
+        saveAndShare: 'Save and share selected assets',
         noMatch: 'No usable assets match this filter.',
       };
   const [assets, setAssets] = useState<MatOSAssetSummary[]>([]);
@@ -522,7 +526,15 @@ export function ProjectAssetPickerDialog({
             >
               {saving ? t('assets.saving') : copy.save}
             </button>
-
+            {onSaveAndShare ? <button
+              type="button"
+              className={styles.shareButton}
+              onClick={() => onSaveAndShare(selectedRefsForSave)}
+              disabled={saving || selectedRefsForSave.length === 0}
+            >
+              <Icon name="share" size={14} />
+              {saving ? t('assets.saving') : copy.saveAndShare}
+            </button> : null}
           </div>
         </footer>
       </section>

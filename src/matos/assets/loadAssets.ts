@@ -532,7 +532,11 @@ async function readProjectConfig(cwd: string, strict = false): Promise<MatOSProj
       : []
   // Resolve bundled assets from this installation, not a saved host path.
   const bundledRoot = parsed.standalone ? getMatOSBundledAssetHostRoot() : undefined
-  const configuredRoots = [...defaultAssetRoots, ...parsed.assetRoots, ...(bundledRoot ? [bundledRoot] : [])]
+  const teamRoots = process.env.MATOS_TEAM_WORKSPACE === '1'
+    ? (process.env.MATOS_TEAM_ASSETS ?? '').split(',').filter(id => /^[0-9a-f]{32}$/.test(id))
+        .map(id => join('/srv/assets', id))
+    : []
+  const configuredRoots = [...defaultAssetRoots, ...parsed.assetRoots, ...teamRoots, ...(bundledRoot ? [bundledRoot] : [])]
   const missingGeneratedExperienceRoots = GENERATED_EXPERIENCE_ASSET_ROOTS.filter(
     generatedRoot => {
       const generatedExperienceRoot = resolveAssetRoot(cwd, generatedRoot)

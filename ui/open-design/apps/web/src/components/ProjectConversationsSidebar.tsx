@@ -221,6 +221,7 @@ interface Props {
   /** Number of native assets persistently selected for this project. */
   selectedAssetCount?: number;
   /** Create/manage cross-user project invite links. */
+  onShareProject?: () => void;
 }
 
 export function ProjectConversationsSidebar({
@@ -244,10 +245,12 @@ export function ProjectConversationsSidebar({
   onOpenAssetFile,
   onManageAssets,
   selectedAssetCount = 0,
+  onShareProject,
 }: Props) {
   const { locale, t } = useI18n();
   const zh = locale.toLowerCase().startsWith('zh');
   const projectAssetsLabel = zh ? '项目资产' : 'Project assets';
+  const shareProjectLabel = zh ? '共享项目' : 'Share project';
   const roles = useMemberRoles();
   const members = resolveProjectMembers(projectMemberRefs, roles, memberNames);
   const assetDrafts = projectAssetDrafts(projectFiles);
@@ -328,7 +331,19 @@ export function ProjectConversationsSidebar({
             {selectedAssetCount > 0 ? <strong>{selectedAssetCount}</strong> : null}
           </button>
         ) : null}
-
+        {onShareProject ? (
+          <button
+            type="button"
+            className="pcs-collapsed-action"
+            title={shareProjectLabel}
+            aria-label={shareProjectLabel}
+            onClick={onShareProject}
+            data-testid="project-share-users"
+          >
+            <Icon name="share" size={14} />
+            <span>{shareProjectLabel}</span>
+          </button>
+        ) : null}
       </aside>
     );
   }
@@ -374,7 +389,7 @@ export function ProjectConversationsSidebar({
         </span>
         <span className="pcs-row-title">{t('project.filesEntry')}</span>
       </button>
-      {onManageAssets ? (
+      {onManageAssets || onShareProject ? (
         <div className="pcs-project-actions" data-testid="project-access-actions">
           {onManageAssets ? (
             <button type="button" onClick={onManageAssets} data-testid="project-manage-assets">
@@ -383,7 +398,12 @@ export function ProjectConversationsSidebar({
               {selectedAssetCount > 0 ? <strong>{selectedAssetCount}</strong> : null}
             </button>
           ) : null}
-
+          {onShareProject ? (
+            <button type="button" onClick={onShareProject} data-testid="project-share-users">
+              <Icon name="share" size={13} />
+              <span>{shareProjectLabel}</span>
+            </button>
+          ) : null}
         </div>
       ) : null}
       <div className="pcs-scroll">

@@ -130,6 +130,8 @@ import {
   useMemberRoles,
 } from './ProjectConversationsSidebar';
 import { MemberInviteDialog } from './MemberInviteDialog';
+import { useMatOSGatewayInfo } from '../matos-gateway';
+import { ProjectShareDialog } from './ProjectShareDialog';
 import { ProjectAssetPickerDialog } from './ProjectAssetPickerDialog';
 import type { QuestionFormOpenRequest } from './AssistantMessage';
 import type { ChatSendMeta } from './ChatComposer';
@@ -3618,6 +3620,10 @@ export function ProjectView({
   }, [currentProject.metadata?.memberBriefs]);
   const [memberInviteOpen, setMemberInviteOpen] = useState(false);
   const [savingMembers, setSavingMembers] = useState(false);
+  const gateway = useMatOSGatewayInfo();
+  const [projectShareOpen, setProjectShareOpen] = useState(false);
+  const [assetShareOpen, setAssetShareOpen] = useState(false);
+  const [assetShareRefs, setAssetShareRefs] = useState<string[]>([]);
   const [assetPickerOpen, setAssetPickerOpen] = useState(false);
   const [savingProjectAssets, setSavingProjectAssets] = useState(false);
   // MatOS group auto-relay: when a member's reply ends with "@NAME: <task>"
@@ -5163,7 +5169,7 @@ export function ProjectView({
   );
 
   const handleSaveProjectAssets = useCallback(
-    async (refs: string[]) => {
+    async (refs: string[], options: { shareAssetsAfterSave?: boolean } = {}) => {
       const cleaned = Array.from(new Set(refs.filter((value) =>
         /^[a-z][a-z0-9-]*:[A-Za-z0-9][A-Za-z0-9._/-]*(?:@[A-Za-z0-9.+-]+)?$/.test(value),
       ))).slice(0, 64);
@@ -5180,6 +5186,10 @@ export function ProjectView({
         await projectDetail.refresh();
         onProjectsRefresh();
         setAssetPickerOpen(false);
+        if (options.shareAssetsAfterSave) {
+          setAssetShareRefs(cleaned);
+          setAssetShareOpen(true);
+        }
 
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : String(cause));
@@ -6201,6 +6211,7 @@ export function ProjectView({
         }}
         onInviteMembers={() => setMemberInviteOpen(true)}
         onManageAssets={() => setAssetPickerOpen(true)}
+        {...(gateway && currentProject.metadata?.projectLocationId !== "shared-workspaces" ? { onShareProject: () => setProjectShareOpen(true) } : {})}
         selectedAssetCount={projectAssetRefs.length}
         onStartGroupChat={() => void handleStartGroupChat()}
         projectMemberRefs={projectMemberRefs}
@@ -6230,6 +6241,25 @@ export function ProjectView({
           onClose={() => setMemberInviteOpen(false)}
         />
       ) : null}
+      {projectShareOpen ? (
+        <ProjectShareDialog
+          projectName={currentProject.name}
+          projectPath={projectDetail.resolvedDir}
+          onClose={() => setProjectShareOpen(false)}
+        />
+      ) : null}
+      {assetShareOpen ? (
+        <ProjectShareDialog
+          mode="assets"
+          projectName={currentProject.name}
+          projectPath={projectDetail.resolvedDir}
+          selectedAssetRefs={assetShareRefs}
+          onClose={() => {
+            setAssetShareOpen(false);
+            setAssetShareRefs([]);
+          }}
+        />
+      ) : null}
       {assetPickerOpen ? (
         <ProjectAssetPickerDialog
           projectId={project.id}
@@ -6237,6 +6267,7 @@ export function ProjectView({
           versionPolicy={currentProject.metadata?.matosAssetVersionPolicy === 'pinned' ? 'pinned' : 'follow-accepted'}
           saving={savingProjectAssets}
           onSave={(refs) => void handleSaveProjectAssets(refs)}
+          {...(gateway ? { onSaveAndShare: (refs: string[]) => void handleSaveProjectAssets(refs, { shareAssetsAfterSave: true }) } : {})}
           onClose={() => setAssetPickerOpen(false)}
         />
       ) : null}
@@ -6280,6 +6311,7 @@ export function ProjectView({
               }}
               onInviteMembers={() => setMemberInviteOpen(true)}
               onManageAssets={() => setAssetPickerOpen(true)}
+              {...(gateway && currentProject.metadata?.projectLocationId !== "shared-workspaces" ? { onShareProject: () => setProjectShareOpen(true) } : {})}
               selectedAssetCount={projectAssetRefs.length}
               onStartGroupChat={() => {
                 void handleStartGroupChat().then(() => swipeToChatPage(true));

@@ -32,7 +32,7 @@ if [[ -z "${TMPDIR:-}" || "$TMPDIR" == /tmp || "$TMPDIR" == /tmp/* ]]; then
 fi
 export TMP="$TMPDIR" TEMP="$TMPDIR"
 case "${1:-}" in gateway|workspace)
-  echo 'This edition has one local user. Start the web workspace with scripts/matos-web.sh.' >&2
+  echo 'Start a personal workspace with ./deploy.sh or a team gateway with ./deploy.sh --multi-user.' >&2
   exit 2 ;;
 esac
 cd "$ROOT_DIR"

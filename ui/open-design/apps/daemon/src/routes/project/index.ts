@@ -1236,6 +1236,11 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
     locations: Array<{ id: string; path: string; builtIn?: boolean }>,
   ): boolean {
     if (!isProjectLocationProject(project)) return true;
+    if (process.env.MATOS_TEAM_WORKSPACE === '1' &&
+        project.metadata?.projectLocationId === SHARED_WORKSPACES_PROJECT_LOCATION_ID) {
+      return project.metadata.baseDir === path.join('/srv/projects', project.id) &&
+        (process.env.MATOS_TEAM_PROJECTS ?? '').split(',').includes(project.id);
+    }
     return locations.some((location) => !location.builtIn && projectBelongsToLocation(project, location));
   }
 

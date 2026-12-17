@@ -1,3 +1,4 @@
+import { useMatOSGatewayInfo } from '../matos-gateway';
 // Lovart-style left navigation rail for the entry view.
 //
 // Renders a narrow icon-only column. The first slot is the brand logo,
@@ -115,6 +116,7 @@ export function EntryNavRail({
   settingsSlot,
 }: Props) {
   const t = useT();
+  const gateway = useMatOSGatewayInfo();
   const pendingEvolutionProposals = usePendingEvolutionProposals();
   const brandLabel = t('app.brand');
   const homeLabel = t('entry.navHome');
@@ -157,6 +159,18 @@ export function EntryNavRail({
       >
         <Icon name="book-open" size={18} />
       </NavButton>
+      {gateway?.isAdmin ? (
+        <NavButton active={false} ariaLabel="MatOS Admin" tooltip="MatOS Admin"
+          onClick={() => window.location.assign('/admin')} testId={`entry-nav-admin${idSuffix}`}>
+          <Icon name="shield" size={18} />
+        </NavButton>
+      ) : null}
+      {gateway ? (
+        <NavButton active={false} ariaLabel="Log out" tooltip="Log out"
+          onClick={() => window.location.assign('/logout')} testId={`entry-nav-logout${idSuffix}`}>
+          <Icon name="log-out" size={18} />
+        </NavButton>
+      ) : null}
       <NavButton
         active={view === 'profile'}
         ariaLabel={t('entry.navProfile')}
